@@ -29,6 +29,7 @@ import math
 import os
 import sys
 import time
+import uuid
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
@@ -38,7 +39,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.concurrency import run_in_threadpool
 
-from . import core, grid, receipts, spend_guard
+from . import core, grid, receipts, rollout, spend_guard
 
 
 @asynccontextmanager
@@ -57,6 +58,23 @@ async def _lifespan(_app: "FastAPI"):
 
 
 app = FastAPI(title="SZL Router", version="1.0", lifespan=_lifespan)
+
+# Staged rollout (plan item #3). Unset SZL_ROLLOUT_CONFIG -> no plans, every
+# request is served exactly as before. A malformed plan raises here, so the
+# process refuses to boot instead of guessing a split (fail closed at boot).
+# Shadow mirroring is OFF unless a plan sets shadow: true.
+_ROLLOUT = rollout.Rollout(rollout.load_plans())
+_SHADOW = rollout.ShadowMirror(
+    lambda target, payload: core.chat(target, payload["messages"],
+                                      temperature=payload.get("temperature"),
+                                      max_tokens=payload.get("max_tokens")))
+
+
+def _header_id(request: Request, name: str) -> Optional[str]:
+    value = (request.headers.get(name) or "").strip()
+    if not value or len(value) > 128 or not value.isprintable():
+        return None
+    return value
 
 
 ALLOW_NO_AUTH_ENV = "SZL_ROUTER_ALLOW_NO_AUTH"
@@ -260,6 +278,18 @@ async def chat_completions(request: Request) -> JSONResponse:
         raise HTTPException(status_code=400, detail="model must be a string")
     if not _is_known_chat_model(model):
         return _model_not_found(model, "chat")
+    requested_model = model
+    selection = _ROLLOUT.select(
+        model,
+        tenant_id=_header_id(request, "x-szl-tenant"),
+        request_id=_header_id(request, "x-request-id") or uuid.uuid4().hex,
+    )
+    if selection.reason != "no_plan":
+        if _is_known_chat_model(selection.target):
+            model = selection.target
+        else:
+            selection = rollout.Selection(requested_model, "stable", requested_model, -1, 0.0,
+                                          None, "target_unknown_fallback")
     # Bind the exact finite-JSON request BEFORE any model dispatch or payment.
     # Reject unsupported Python/NaN payloads instead of serving a response
     # whose claimed request digest would be ambiguous or impossible to mint.
@@ -296,7 +326,7 @@ async def chat_completions(request: Request) -> JSONResponse:
     observer = {
         "endpoint": "/v1/chat/completions",
         "auth_mode": "bearer" if os.environ.get("SZL_ROUTER_TOKEN", "").strip() else "open",
-        "requested_model": model,
+        "requested_model": requested_model,
         "note": ("observer frame: what this caller asked for and how they were "
                  "authenticated — the receipt verdict is relative to this frame"),
     }
@@ -323,6 +353,13 @@ async def chat_completions(request: Request) -> JSONResponse:
     )
     if envelope is not None:
         headers["x-szl-receipt"] = receipts.encode_header(envelope)
+    if selection.reason != "no_plan":
+        headers["x-szl-rollout"] = json.dumps(selection.as_receipt_block(),
+                                              separators=(",", ":"), sort_keys=True)
+        # Fire-and-forget; the mirrored response is discarded and never returned.
+        _SHADOW.mirror(selection.shadow_target, {
+            "messages": messages, "temperature": body.get("temperature"),
+            "max_tokens": body.get("max_tokens")})
     # Redact after the receipt is built (base_url is not a receipt field, so
     # signed receipts are byte-identical either way).
     return JSONResponse(content=_redact_provenance(result), headers=headers)
