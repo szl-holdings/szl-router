@@ -56,6 +56,20 @@ supported, but unqualified cloud-grid and paid Moonshot overrides fail before
 transport. The router was built after studying LiteLLM proxy, OpenRouter, and
 lm-sys RouteLLM — leaner, and pinned to SZL doctrine.
 
+## Provider-adapter conformance (absorb lane)
+
+`szl_router/adapters.py` puts a LiteLLM-compatible adapter boundary in front of
+every upstream: the router speaks ONE request/response contract internally
+(OpenAI chat-completions shape), ollama is translated to/from its `/api/chat`
+shape, and every upstream body normalizes with deterministic fail-closed
+verdicts (OK / UPSTREAM_ERROR / EMPTY_CHOICES / CONTENT_NOT_STRING /
+SCHEMA_INVALID / ADAPTER_UNKNOWN). Credential-shaped keys in a request body
+are refused, never stripped. `szl_router/conformance_fixtures.json` pins
+synthetic per-adapter cases; `test_adapter_conformance.py` runs them and
+seals the run into a wall-clock-free digest receipt (drift-gated), carrying no
+raw payload. Studied after LiteLLM proxy, OpenRouter, and RouteLLM; leaner and
+pinned to SZL doctrine.
+
 ## CI
 
 `CI` workflow (`.github/workflows/ci.yml`) runs the test suite. This is a **private**
