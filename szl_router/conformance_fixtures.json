@@ -1,0 +1,20 @@
+[
+  {"adapter": "openai", "case": "openai-ok", "expected_verdict": "OK",
+   "response": {"id": "chatcmpl-synth-001", "model": "synth-a", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "conformance ok"}}], "usage": {"prompt_tokens": 9, "completion_tokens": 5}}},
+  {"adapter": "groq", "case": "groq-ok", "expected_verdict": "OK",
+   "response": {"id": "chatcmpl-synth-002", "model": "synth-b", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "conformance ok groq"}}], "usage": {"prompt_tokens": 7, "completion_tokens": 3}}},
+  {"adapter": "nvidia_nim", "case": "nim-ok", "expected_verdict": "OK",
+   "response": {"id": "chatcmpl-synth-003", "model": "synth-c", "choices": [{"index": 0, "finish_reason": "length", "message": {"role": "assistant", "content": "conformance ok nim"}}], "usage": {"prompt_tokens": 11, "completion_tokens": 2}}},
+  {"adapter": "ollama", "case": "ollama-ok", "expected_verdict": "OK",
+   "response": {"model": "synth-d", "message": {"role": "assistant", "content": "conformance ok ollama"}, "done": true, "prompt_eval_count": 13, "eval_count": 4}},
+  {"adapter": "openai", "case": "openai-upstream-error", "expected_verdict": "UPSTREAM_ERROR",
+   "response": {"error": {"message": "synthetic quota exceeded", "type": "rate_limit_error"}}},
+  {"adapter": "openai", "case": "openai-empty-choices", "expected_verdict": "EMPTY_CHOICES",
+   "response": {"id": "chatcmpl-synth-004", "model": "synth-a", "choices": [], "usage": {"prompt_tokens": 1, "completion_tokens": 0}}},
+  {"adapter": "openai", "case": "openai-content-not-string", "expected_verdict": "CONTENT_NOT_STRING",
+   "response": {"id": "chatcmpl-synth-005", "model": "synth-a", "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": {"nested": "not-a-string"}}}], "usage": {"prompt_tokens": 2, "completion_tokens": 1}}},
+  {"adapter": "openai", "case": "openai-schema-invalid", "expected_verdict": "SCHEMA_INVALID",
+   "response": ["not", "an", "object"]},
+  {"adapter": "ollama", "case": "ollama-missing-message", "expected_verdict": "CONTENT_NOT_STRING",
+   "response": {"model": "synth-d", "done": false}}
+]
