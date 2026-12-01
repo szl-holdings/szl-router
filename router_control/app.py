@@ -213,7 +213,13 @@ def load_settings() -> Settings:
     if not raw:
         return Settings(Registry(), allowed_hosts, egress, "UNAVAILABLE_NOT_CONFIGURED")
     try:
-        parsed = json.loads(raw)
+        def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            result = dict(pairs)
+            if len(result) != len(pairs):
+                raise ValueError("duplicate registry key")
+            return result
+
+        parsed = json.loads(raw, object_pairs_hook=unique_object)
         registry = Registry.model_validate(parsed)
         normalized: list[ProviderRecord] = []
         for provider in registry.providers:
