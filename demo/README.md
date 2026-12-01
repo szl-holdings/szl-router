@@ -6,8 +6,8 @@ and no cloud fallback. It is disabled in normal servers unless the operator sets
 `SZL_LOCAL_OLLAMA_ENABLE=1`; the demo enables it only in its isolated process.
 Existing logical production routes stay unchanged.
 
-Install the repository's normal HTTP/test dependencies and the receipt library
-before going offline (the same installation used by CI). Start Ollama and choose
+Install the repository's test extra in a fresh virtual environment before going
+offline. It includes the receipt verifier used by the demo. Start Ollama and choose
 an exact model name from `ollama list`, including its tag. This demo never
 downloads, redistributes, or admits a model license. If the shared daemon is busy,
 use `--isolated-cpu` to launch a hidden temporary worker on a fresh loopback port.
@@ -23,8 +23,7 @@ to 30 seconds. Every completed request must report zero VRAM residency in this
 mode; that is local daemon evidence, not independent hardware attestation.
 
 ```text
-python -m pip install -e ".[test]"
-python -m pip install "git+https://github.com/szl-holdings/szl-receipt.git@b33ce876e762bf502f1b48bbcfc4c51b24a352b7"
+python -m pip install -e ".[test]" "szl-receipt-dsse==0.3.3"
 ```
 
 ```text
