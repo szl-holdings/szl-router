@@ -23,12 +23,37 @@ class GuardPolicy:
 
 BYPASS = GuardPolicy()
 
+def _timeout_ms(body: dict, key: str, default: int) -> int:
+    """Plan may only TIGHTEN a deadline (1..default ms), never loosen it."""
+    if key not in body:
+        return default
+    v = body[key]
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or v != v or v < 1:
+        raise ValueError(key)
+    return int(min(v, default))
+
+
+def _classifiers(body: dict) -> tuple:
+    if "classifiers" not in body:
+        return BYPASS.classifiers
+    c = body["classifiers"]
+    if not isinstance(c, (list, tuple)) or not c or not all(isinstance(x, str) and x.strip() for x in c):
+        raise ValueError("classifiers")  # empty / non-string => malformed => bypass
+    return tuple(c)
+
+
 def load_policy(plan: dict | None, now: float | None = None) -> GuardPolicy:
     now = time.time() if now is None else now
     if not plan:
         return BYPASS
+    if not isinstance(plan, dict):
+        return GuardPolicy(reason="malformed")
     body = {k: v for k, v in plan.items() if k != "sha"}
-    if plan.get("sha") != hashlib.sha256(_canon(body)).hexdigest():
+    try:  # NaN/Infinity (json.loads accepts them) or non-serialisable values => malformed
+        digest = hashlib.sha256(_canon(body)).hexdigest()
+    except (ValueError, TypeError):
+        return GuardPolicy(reason="malformed")
+    if plan.get("sha") != digest:
         return GuardPolicy(reason="bad_hash")
     try:
         if now > float(body["issued_at"]) + float(body["ttl"]):
@@ -40,9 +65,11 @@ def load_policy(plan: dict | None, now: float | None = None) -> GuardPolicy:
         return GuardPolicy(
             plan_id=str(body["plan_id"]), valid=True, canary_pct=pct, mode=mode,
             chat_mode=body.get("chat_mode", "abstain") if body.get("chat_mode") in ("abstain", "pass") else "abstain",
-            classifiers=tuple(body.get("classifiers", BYPASS.classifiers)),
+            classifiers=_classifiers(body),
             llama_guard_enabled=bool(body.get("llama_guard_enabled", False)),
             rate_per_min=int(body.get("rate_per_min", 60)), burst=int(body.get("burst", 20)),
+            input_timeout_ms=_timeout_ms(body, "input_timeout_ms", GuardPolicy.input_timeout_ms),
+            output_timeout_ms=_timeout_ms(body, "output_timeout_ms", GuardPolicy.output_timeout_ms),
             reason="ok")
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return GuardPolicy(reason="malformed")
