@@ -83,6 +83,9 @@ server:
 # rollout plan (router_control/rollout_plan.py PlanPublisher). It publishes a
 # versioned, sha256-hashed, TTL'd JSON plan to the path the data plane reads
 # from SZL_ROUTER_CONTROL_PLAN_PATH; szl_router only verifies and executes it.
+# The plan hash is integrity only. Set SZL_ROLLOUT_PLAN_MAC_KEY (shared secret, >= 16 bytes,
+# same value as the publisher's mac_key) to require an HMAC; without it the data plane refuses
+# any route above 1% canary weight.
 # Unset path = no plan = no change. Missing / expired / bad-hash / replayed
 # plan = 100% stable (never last-known-canary). SZL_ROLLOUT_KILL=1 = 100% stable.
 # Shadow is OFF unless the published plan sets it. Example route entry:

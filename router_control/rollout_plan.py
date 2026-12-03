@@ -18,6 +18,13 @@ Plan document (schema ``szl.router.rollout-plan/v1``)::
 * ``ttl_s``: the controller must republish before it lapses. A plan that is
   not refreshed in time sends the data plane 100% to stable.
 
+Authenticity: ``sha256`` is integrity only (anyone who can write the file can
+recompute it). When the publisher has a ``mac_key`` it adds ``mac`` = HMAC-SHA256
+over the canonical JSON of every field except ``sha256`` and ``mac``; the data
+plane, holding the same key, rejects a plan without a valid ``mac``. Without a
+key the plan is unauthenticated and the data plane refuses any route above
+``MAX_UNAUTHENTICATED_WEIGHT_PCT`` (1%), so ``build()`` refuses to emit one.
+
 Rollback latch: ``rollback()`` sets the canary weight to 0 and records
 ``latched_by`` and ``reason``. While latched, no weight change is accepted.
 Only ``reset_latch()`` by a named human clears it, and weight stays 0 until
@@ -29,6 +36,7 @@ without a named approval.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -42,6 +50,7 @@ PLAN_SCHEMA = "szl.router.rollout-plan/v1"
 DEFAULT_TTL_S = 300.0
 MAX_TTL_S = 86_400.0
 DEFAULT_CANARY_WEIGHT_PCT = 1.0
+MAX_UNAUTHENTICATED_WEIGHT_PCT = 1.0  # the data plane enforces the same value (a test pins them equal)
 # Actors that may never clear a latch: a reset is a human act.
 AUTOMATED_ACTORS = frozenset({"", "auto", "router_control", "router_control.promotion",
                               "promotion", "controller", "system"})
@@ -66,6 +75,11 @@ def canonical_bytes(body: Mapping[str, Any]) -> bytes:
 
 def plan_sha256(doc: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_bytes({k: v for k, v in doc.items() if k != "sha256"})).hexdigest()
+
+
+def plan_mac(doc: Mapping[str, Any], key: bytes) -> str:
+    body = {k: v for k, v in doc.items() if k not in ("sha256", "mac")}
+    return hmac.new(key, canonical_bytes(body), hashlib.sha256).hexdigest()
 
 
 def _nonempty_str(v: Any) -> bool:
@@ -102,8 +116,12 @@ class PlanPublisher:
     version: int = 0
     routes: Dict[str, RouteState] = field(default_factory=dict)
     audit: List[Dict[str, Any]] = field(default_factory=list)
+    mac_key: Optional[bytes] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.mac_key is not None and (not isinstance(self.mac_key, (bytes, bytearray))
+                                         or len(self.mac_key) < 16):
+            raise PlanPolicyError("mac_key must be bytes of >= 16 bytes")
         if (isinstance(self.ttl_s, bool) or not isinstance(self.ttl_s, (int, float))
                 or not math.isfinite(self.ttl_s) or not 0 < self.ttl_s <= MAX_TTL_S):
             raise PlanPolicyError(f"ttl_s must be within (0, {MAX_TTL_S:g}]")
@@ -182,7 +200,14 @@ class PlanPublisher:
     # ---- publication -----------------------------------------------------
 
     def build(self, now: Optional[float] = None) -> Dict[str, Any]:
-        """Bump the version and return the hashed plan document."""
+        """Bump the version and return the hashed (and, with a key, MAC'd) plan document."""
+        if self.mac_key is None:
+            over = sorted(r for r, st in self.routes.items()
+                          if not st.latch and st.canary_weight_pct > MAX_UNAUTHENTICATED_WEIGHT_PCT)
+            if over:
+                raise PlanPolicyError(
+                    f"routes {over} exceed {MAX_UNAUTHENTICATED_WEIGHT_PCT:g}% but the publisher has no "
+                    "mac_key; the data plane refuses unauthenticated plans above that ceiling")
         self.version += 1
         doc: Dict[str, Any] = {
             "schema": PLAN_SCHEMA,
@@ -193,6 +218,8 @@ class PlanPublisher:
             "salt": self.salt,
             "routes": {r: s.as_plan() for r, s in sorted(self.routes.items())},
         }
+        if self.mac_key is not None:
+            doc["mac"] = plan_mac(doc, bytes(self.mac_key))
         doc["sha256"] = plan_sha256(doc)
         return doc
 

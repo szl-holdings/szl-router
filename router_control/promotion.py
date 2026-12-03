@@ -14,8 +14,13 @@ Rules (fail closed):
   stable + margin; canary p95 above the ceiling or above stable * ratio;
   held-out delta below ``-max_heldout_regression``; refusal rate above stable
   + margin. Rollback is the safe direction, so it needs fewer samples.
+  A *comparative* breach (against the stable arm) additionally needs at least
+  ``min_samples_rollback`` stable requests; an absolute ceiling does not.
 * HOLD (verdict UNKNOWN) when any metric needed to promote is missing,
-  non-finite, stale, or under its minimum sample size. UNKNOWN never promotes.
+  non-finite, stale, from an UNKNOWN source, or under its minimum sample size
+  (canary ``min_samples_promote`` and stable ``min_stable_samples_promote``).
+  UNKNOWN never promotes. Evidence whose ``source`` is blank or ``UNKNOWN``
+  cannot promote; it can still trigger the safe rollback direction.
 * PROMOTE_STEP to the next stage (default 1 -> 10 -> 50 -> 100) only when every
   check passes with full samples AND the next stage is within
   ``max_auto_stage_pct``. Default ceiling is 1.0: going past the first 1%
@@ -60,6 +65,7 @@ class SLOPolicy:
     refusal_margin: float = 0.03
     min_samples_promote: int = 500
     min_samples_rollback: int = 50
+    min_stable_samples_promote: int = 500
     min_heldout_samples: int = 200
     max_evidence_age_s: float = 900.0
     stages: Sequence[float] = DEFAULT_STAGES
@@ -157,31 +163,40 @@ class PromotionController:
         c["evidence_fresh"] = "PASS" if fresh else "UNKNOWN"
 
         n = ev.canary.requests if _is_count(ev.canary.requests) else None
+        sn = ev.stable.requests if _is_count(ev.stable.requests) else None
         ce, se = ev.canary.error_rate, ev.stable.error_rate
 
-        def _gate(breach: Optional[bool], have_n: Optional[int]) -> str:
-            if breach is None or have_n is None:
+        src = ev.source.strip().upper() if isinstance(ev.source, str) else ""
+        c["evidence_source"] = "PASS" if src and src != "UNKNOWN" else "UNKNOWN"
+        c["stable_samples"] = "PASS" if sn is not None and sn >= p.min_stable_samples_promote else "UNKNOWN"
+
+        def _gate(abs_breach: Optional[bool], cmp_breach: Optional[bool]) -> str:
+            """Absolute ceilings need canary samples; comparisons need both arms."""
+            if abs_breach is None or cmp_breach is None or n is None:
                 return "UNKNOWN"
-            if breach and have_n >= p.min_samples_rollback:
-                return "FAIL"
-            if have_n < p.min_samples_promote:
+            if n >= p.min_samples_rollback:
+                if abs_breach:
+                    return "FAIL"
+                if cmp_breach and sn is not None and sn >= p.min_samples_rollback:
+                    return "FAIL"
+            if n < p.min_samples_promote or sn is None or sn < p.min_stable_samples_promote:
                 return "UNKNOWN"
-            return "FAIL" if breach else "PASS"
+            return "FAIL" if (abs_breach or cmp_breach) else "PASS"
 
         if ce is None or se is None:
             c["error_rate"] = "UNKNOWN"
         else:
-            c["error_rate"] = _gate(ce > p.max_error_rate or ce > se + p.error_rate_margin, n)
+            c["error_rate"] = _gate(ce > p.max_error_rate, ce > se + p.error_rate_margin)
 
         cp, sp = ev.canary.p95_ms, ev.stable.p95_ms
         if not (_finite(cp) and _finite(sp)) or cp < 0 or sp < 0:
             c["p95_latency"] = "UNKNOWN"
         else:
-            c["p95_latency"] = _gate(cp > p.max_p95_ms or cp > sp * p.p95_ratio, n)
+            c["p95_latency"] = _gate(cp > p.max_p95_ms, cp > sp * p.p95_ratio)
 
         cr, sr = ev.canary.refusal_rate, ev.stable.refusal_rate
         if _finite(cr) and _finite(sr):
-            c["refusal_rate"] = _gate(cr > sr + p.refusal_margin, n)
+            c["refusal_rate"] = _gate(False, cr > sr + p.refusal_margin)
         else:
             c["refusal_rate"] = "UNKNOWN"
 
@@ -287,5 +302,7 @@ def apply_decision(decision: Decision, publisher: Any, *,
     if decision.verdict == VERDICT_PROMOTE:
         return publisher.set_canary_weight(decision.route, decision.stage_after_pct,
                                            approved_by=approved_by)
-    state = publisher.plans()[decision.route]
+    state = publisher.plans().get(decision.route)
+    if state is None:  # HOLD on a route the publisher does not know: nothing is routed to a canary
+        return 0.0
     return 0.0 if state.latch else float(state.canary_weight_pct)

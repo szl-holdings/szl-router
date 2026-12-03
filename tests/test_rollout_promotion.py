@@ -24,10 +24,12 @@ from szl_router import rollout as ro
 
 NOW = 1_800_000_000.0
 REPO = pathlib.Path(__file__).resolve().parents[1]
+KEY = b"test-plan-mac-key-0123456789abcdef"  # dummy test key, not a secret
 
 
 def _publisher(weight=1.0, **kw):
     kw.setdefault("clock", lambda: NOW)
+    kw.setdefault("mac_key", KEY)
     pub = rp.PlanPublisher(**kw)
     pub.set_route("szl-fast", stable="szl-fast", canary="szl-large",
                   canary_weight_pct=weight,
@@ -52,7 +54,7 @@ class Box:
 
 
 def _rollout(box, now=NOW):
-    return ro.Rollout(ro.PlanConsumer(box, clock=lambda: now, refresh_interval_s=0.0))
+    return ro.Rollout(ro.PlanConsumer(box, clock=lambda: now, refresh_interval_s=0.0, mac_key=KEY))
 
 
 def _arms(r, n=2000, now=NOW, route="szl-fast"):
@@ -62,7 +64,7 @@ def _arms(r, n=2000, now=NOW, route="szl-fast"):
 # ---- (1) versioned, hashed plan published by router_control ----------------
 
 def test_plan_contract_fields_and_hash():
-    pub = _publisher()
+    pub = _publisher(mac_key=None)  # unkeyed publisher: exactly the base contract fields
     doc = pub.build(now=NOW)
     assert set(doc) == {"schema", "plan_id", "version", "issued_at", "ttl_s", "salt",
                         "routes", "sha256"}
@@ -127,6 +129,7 @@ def test_data_plane_executes_published_file(tmp_path, monkeypatch):
     path = tmp_path / "plan.json"
     _publisher(weight=100.0).publish(str(path), now=NOW)
     monkeypatch.setenv(ro.ENV_PLAN_PATH, str(path))
+    monkeypatch.setenv(ro.ENV_MAC_KEY, KEY.decode())
     r = ro.Rollout.from_env()
     s = r.select("szl-fast", caller_key="t:a", now=NOW + 1)
     assert s.arm == "canary" and s.target == "szl-large" and s.plan_version == 1
@@ -169,7 +172,7 @@ def test_fail_to_stable_when_controller_unreachable_past_ttl():
     pub = _publisher(weight=100.0, ttl_s=30.0)
     box = Box(pub.build(now=NOW))
     clock = {"t": NOW}
-    r = ro.Rollout(ro.PlanConsumer(box, clock=lambda: clock["t"], refresh_interval_s=0.0))
+    r = ro.Rollout(ro.PlanConsumer(box, clock=lambda: clock["t"], refresh_interval_s=0.0, mac_key=KEY))
     assert r.select("szl-fast", caller_key="t:a").arm == "canary"
     box.fail = True
     clock["t"] = NOW + 10  # unreachable but within ttl: keep executing the verified plan
@@ -332,6 +335,7 @@ def test_latch_plan_with_weight_and_latch_still_stable():
     """Even a hand-built plan that latches but keeps a weight executes stable."""
     doc = _publisher(weight=100.0, max_auto_stage_pct=100.0).build(now=NOW)
     doc["routes"]["szl-fast"]["latch"] = {"latched_by": "human", "reason": "r"}
+    doc["mac"] = rp.plan_mac(doc, KEY)
     doc["sha256"] = ro.plan_sha256(doc)
     s = _rollout(Box(doc)).select("szl-fast", caller_key="t:a", now=NOW)
     assert s.arm == "stable" and s.reason == "latched"
@@ -343,7 +347,7 @@ def test_shadow_off_by_default_in_publisher_plan_and_config():
     pub = _publisher()
     route = pub.build(now=NOW)["routes"]["szl-fast"]
     assert route["shadow"] is False and route["shadow_target"] is None
-    v = ro.verify_plan(pub.build(now=NOW), now=NOW)
+    v = ro.verify_plan(pub.build(now=NOW), now=NOW, mac_key=KEY)
     assert v.routes["szl-fast"].mirror_target is None
     assert all(s.shadow_target is None for s in _arms(_rollout(Box(pub.build(now=NOW))), 200))
     cfg = (REPO / "config.example.yaml").read_text()
@@ -351,7 +355,7 @@ def test_shadow_off_by_default_in_publisher_plan_and_config():
 
 
 def test_shadow_requires_target_when_on():
-    pub = rp.PlanPublisher(clock=lambda: NOW)
+    pub = rp.PlanPublisher(clock=lambda: NOW, mac_key=KEY)
     with pytest.raises(rp.PlanPolicyError):
         pub.set_route("r", stable="r", shadow=True)
     with pytest.raises(rp.PlanPolicyError):
@@ -420,11 +424,11 @@ def test_app_unchanged_without_plan(stub, monkeypatch):
 
 
 def test_app_canary_arm_and_shadow_never_returned(stub, monkeypatch):
-    pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0)
+    pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0, mac_key=KEY)
     pub.set_route("szl-fast", stable="szl-fast", canary="szl-large", canary_weight_pct=100.0,
                   shadow=True, shadow_target="szl-coder")
     box = Box(pub.build())
-    monkeypatch.setattr(app_mod, "_ROLLOUT", ro.Rollout(ro.PlanConsumer(box, clock=lambda: NOW)))
+    monkeypatch.setattr(app_mod, "_ROLLOUT", ro.Rollout(ro.PlanConsumer(box, clock=lambda: NOW, mac_key=KEY)))
     mirrored = []
     shadow = ro.ShadowMirror(lambda t, p: mirrored.append(t) or {"choices": "SHADOW"})
     monkeypatch.setattr(app_mod, "_SHADOW", shadow)
@@ -442,7 +446,7 @@ def test_app_tampered_plan_serves_stable(stub, monkeypatch):
     doc = pub.build(now=NOW)
     doc["routes"]["szl-fast"]["canary"] = "szl-coder"  # tamper without rehashing
     monkeypatch.setattr(app_mod, "_ROLLOUT",
-                        ro.Rollout(ro.PlanConsumer(Box(doc), clock=lambda: NOW)))
+                        ro.Rollout(ro.PlanConsumer(Box(doc), clock=lambda: NOW, mac_key=KEY)))
     r = _post(HI, {"x-szl-tenant": "acme"})
     assert r.status_code == 200 and stub == ["szl-fast"]
     hdr = json.loads(r.headers["x-szl-rollout"])
@@ -549,3 +553,204 @@ def test_promotion_step_actuates_publisher_within_ceiling():
     with pytest.raises(rp.NeedsNamedApproval):
         pr.apply_decision(d, strict)
     assert pr.apply_decision(d, strict, approved_by="Stephen: yes stage 10") == 10.0
+
+
+# ---- Kimi review findings (draft PR #188) ----------------------------------
+
+def _ev2(stable_n=5000, canary_n=1000, **kw):
+    """Like _ev but with explicit stable/canary request counts."""
+    base = _ev(n=canary_n, **kw)
+    return pr.Evidence(route=base.route,
+                       stable=pr.ArmStats(requests=stable_n, errors=stable_n // 500,
+                                          p95_ms=base.stable.p95_ms, refusal_rate=0.05),
+                       canary=base.canary, heldout_delta=base.heldout_delta,
+                       heldout_samples=base.heldout_samples, observed_at=base.observed_at,
+                       source=kw.get("source", "test"))
+
+
+def test_tiny_stable_baseline_cannot_promote():
+    # 1000 canary requests vs ONE stable request used to PASS every gate.
+    c = pr.PromotionController("szl-fast", pr.SLOPolicy(max_auto_stage_pct=100.0))
+    d = c.evaluate(_ev2(stable_n=1), now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and c.stage_pct == 1.0
+    assert d.checks["stable_samples"] == "UNKNOWN"
+    assert "unknown:stable_samples" in d.reasons
+    assert d.checks["p95_latency"] == "UNKNOWN" and d.checks["error_rate"] == "UNKNOWN"
+
+
+def test_enough_stable_samples_promote_again():
+    c = pr.PromotionController("szl-fast", pr.SLOPolicy(max_auto_stage_pct=100.0))
+    assert c.evaluate(_ev2(stable_n=500), now=NOW).verdict == pr.VERDICT_PROMOTE
+
+
+def test_comparative_breach_against_tiny_stable_baseline_does_not_roll_back():
+    # p95 ratio breach (1500 > 800*1.25) judged against a 10-request baseline is noise.
+    c = pr.PromotionController("szl-fast")
+    d = c.evaluate(_ev2(stable_n=10, c_p95=1500.0), now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and d.checks["p95_latency"] == "UNKNOWN"
+    # ...but with a real baseline the same breach rolls back
+    d2 = pr.PromotionController("szl-fast").evaluate(_ev2(stable_n=5000, c_p95=1500.0), now=NOW)
+    assert d2.verdict == pr.VERDICT_ROLLBACK and "slo_breach:p95_latency" in d2.reasons
+
+
+def test_absolute_ceiling_breach_rolls_back_even_with_tiny_stable_baseline():
+    d = pr.PromotionController("szl-fast").evaluate(_ev2(stable_n=1, c_p95=20000.0), now=NOW)
+    assert d.verdict == pr.VERDICT_ROLLBACK and "slo_breach:p95_latency" in d.reasons
+
+
+@pytest.mark.parametrize("src", ["UNKNOWN", "unknown", "", "   "])
+def test_evidence_with_unknown_source_never_promotes(src):
+    c = pr.PromotionController("szl-fast", pr.SLOPolicy(max_auto_stage_pct=100.0))
+    ev = _ev()
+    ev = pr.Evidence(**{**ev.__dict__, "source": src})
+    d = c.evaluate(ev, now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and "unknown:evidence_source" in d.reasons
+    assert c.stage_pct == 1.0
+
+
+def test_default_source_is_unknown_and_holds():
+    ev = _ev()
+    d = pr.PromotionController("szl-fast", pr.SLOPolicy(max_auto_stage_pct=100.0)).evaluate(
+        pr.Evidence(route=ev.route, stable=ev.stable, canary=ev.canary, heldout_delta=0.0,
+                    heldout_samples=300, observed_at=NOW - 10), now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and d.checks["evidence_source"] == "UNKNOWN"
+
+
+def test_apply_decision_hold_for_unknown_route_returns_zero_not_keyerror():
+    pub = _publisher()
+    d = pr.PromotionController("szl-fast").evaluate(_ev(), now=NOW)
+    d.route = "no-such-route"
+    assert d.verdict == pr.VERDICT_HOLD
+    assert pr.apply_decision(d, pub) == 0.0
+
+
+# -- plan authenticity and the data-plane ceiling --
+
+def test_forged_unkeyed_plan_at_100pct_is_refused_when_no_key():
+    # Attacker with write access recomputes the sha256 of a 100% plan. No MAC key configured.
+    doc = _publisher(weight=100.0, mac_key=KEY).build(now=NOW)
+    doc.pop("mac")
+    doc["sha256"] = ro.plan_sha256(doc)
+    with pytest.raises(ro.RolloutPlanError) as e:
+        ro.verify_plan(doc, now=NOW)
+    assert e.value.code == "weight_above_ceiling"
+    r = ro.Rollout(ro.PlanConsumer(Box(doc), clock=lambda: NOW, refresh_interval_s=0.0))
+    sels = _arms(r, 300)
+    assert all(s.arm == "stable" and s.reason == "plan_invalid:weight_above_ceiling" for s in sels)
+
+
+def test_forged_plan_without_valid_mac_is_refused_when_key_configured():
+    pub = _publisher(weight=100.0)
+    doc = pub.build(now=NOW)
+    forged = json.loads(json.dumps(doc))
+    forged["routes"]["szl-fast"]["canary"] = "szl-coder"
+    forged["sha256"] = ro.plan_sha256(forged)      # attacker can recompute sha256, not the HMAC
+    r = _rollout(Box(forged))
+    assert {s.reason for s in _arms(r, 200)} == {"plan_invalid:bad_mac"}
+    nomac = json.loads(json.dumps(doc)); nomac.pop("mac"); nomac["sha256"] = ro.plan_sha256(nomac)
+    assert {s.reason for s in _arms(_rollout(Box(nomac)), 50)} == {"plan_invalid:bad_mac"}
+    wrongkey = rp.PlanPublisher(clock=lambda: NOW, mac_key=b"another-key-0123456789abcdef!")
+    wrongkey.set_route("szl-fast", stable="szl-fast", canary="szl-large",
+                       canary_weight_pct=100.0, approved_by="test")
+    assert {s.reason for s in _arms(_rollout(Box(wrongkey.build(now=NOW))), 50)} == {"plan_invalid:bad_mac"}
+
+
+def test_authentic_keyed_plan_above_one_pct_is_executed():
+    r = _rollout(Box(_publisher(weight=50.0).build(now=NOW)))
+    assert any(s.arm == "canary" for s in _arms(r, 200))
+
+
+def test_unkeyed_plan_at_or_below_one_pct_is_allowed():
+    doc = _publisher(weight=1.0, mac_key=None).build(now=NOW)
+    r = ro.Rollout(ro.PlanConsumer(Box(doc), clock=lambda: NOW, refresh_interval_s=0.0))
+    assert r.select("szl-fast", caller_key="t:a", now=NOW).reason in ("weighted",)
+
+
+def test_publisher_refuses_to_emit_unauthenticated_plan_above_ceiling():
+    pub = _publisher(weight=10.0, mac_key=None)
+    with pytest.raises(rp.PlanPolicyError):
+        pub.build(now=NOW)
+
+
+def test_mac_helpers_agree_and_ceilings_match():
+    doc = _publisher(weight=1.0).build(now=NOW)
+    assert doc["mac"] == ro.plan_mac(doc, KEY) == rp.plan_mac(doc, KEY)
+    assert ro.MAX_UNAUTHENTICATED_WEIGHT_PCT == rp.MAX_UNAUTHENTICATED_WEIGHT_PCT
+
+
+def test_short_mac_keys_are_rejected():
+    with pytest.raises(rp.PlanPolicyError):
+        rp.PlanPublisher(mac_key=b"short")
+    with pytest.raises(ValueError):
+        ro.PlanConsumer(Box(None), mac_key=b"short")
+
+
+def test_short_env_key_never_downgrades_to_unauthenticated(tmp_path, monkeypatch):
+    path = tmp_path / "plan.json"
+    _publisher(weight=1.0).publish(str(path), now=NOW)
+    monkeypatch.setenv(ro.ENV_PLAN_PATH, str(path))
+    monkeypatch.setenv(ro.ENV_MAC_KEY, "short")
+    s = ro.Rollout.from_env().select("szl-fast", caller_key="t:a", now=NOW)
+    assert s.arm == "stable" and s.reason == "plan_invalid:bad_mac"
+
+
+def test_older_plan_id_cannot_displace_newer_plan_id():
+    new = _publisher(weight=1.0)
+    old = _publisher(weight=1.0)           # different plan_id
+    box = Box(new.build(now=NOW))
+    r = _rollout(box)
+    assert r.select("szl-fast", caller_key="t:a", now=NOW).reason == "weighted"
+    box.set(old.build(now=NOW - 100))      # authentic, but older than what we already accepted
+    assert r.select("szl-fast", caller_key="t:a", now=NOW).reason == "plan_invalid:plan_id_older"
+    box.set(old.build(now=NOW + 5))        # a genuinely newer plan_id is accepted
+    assert r.select("szl-fast", caller_key="t:a", now=NOW + 5).reason == "weighted"
+
+
+# -- shadow mirror memory --
+
+def test_shadow_mirror_prunes_finished_threads_and_bounds_records():
+    m = ro.ShadowMirror(lambda t, p: None, max_inflight=4)
+    for _ in range(ro.MAX_SHADOW_RECORDS + 300):
+        m.mirror("szl-large", {})
+        m.join()
+    assert m.stats.started == m.stats.ok == ro.MAX_SHADOW_RECORDS + 300
+    assert len(m.stats.records) == ro.MAX_SHADOW_RECORDS
+    assert len(m._threads) <= 2
+
+
+def test_shadow_join_uses_one_overall_budget():
+    import time
+    gate = threading.Event()
+    m = ro.ShadowMirror(lambda t, p: gate.wait(10), max_inflight=8)
+    for _ in range(6):
+        m.mirror("szl-large", {})
+    t0 = time.monotonic()
+    m.join(timeout=0.3)
+    assert time.monotonic() - t0 < 1.0     # was 6 * 0.3 s
+    gate.set(); m.join()
+
+
+# -- unknown plan target falls back to the verified stable target --
+
+def test_app_unknown_canary_target_serves_plan_stable_not_requested_model(stub, monkeypatch):
+    pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0, mac_key=KEY)
+    pub.set_route("szl-fast", stable="szl-large", canary="no-such-model-xyz",
+                  canary_weight_pct=100.0, approved_by="test")
+    monkeypatch.setattr(app_mod, "_ROLLOUT", ro.Rollout(ro.PlanConsumer(
+        Box(pub.build(now=NOW)), clock=lambda: NOW, mac_key=KEY)))
+    r = _post(HI, {"x-szl-tenant": "acme"})
+    assert r.status_code == 200 and stub == ["szl-large"]
+    hdr = json.loads(r.headers["x-szl-rollout"])
+    assert hdr["arm"] == "stable" and hdr["target"] == "szl-large"
+    assert hdr["reason"] == "target_unknown_fallback_stable"
+
+
+def test_app_unknown_targets_everywhere_fall_back_to_requested_model(stub, monkeypatch):
+    pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0, mac_key=KEY)
+    pub.set_route("szl-fast", stable="no-such-stable", canary="no-such-canary",
+                  canary_weight_pct=100.0, approved_by="test")
+    monkeypatch.setattr(app_mod, "_ROLLOUT", ro.Rollout(ro.PlanConsumer(
+        Box(pub.build(now=NOW)), clock=lambda: NOW, mac_key=KEY)))
+    r = _post(HI, {"x-szl-tenant": "acme"})
+    assert r.status_code == 200 and stub == ["szl-fast"]
+    assert json.loads(r.headers["x-szl-rollout"])["reason"] == "target_unknown_fallback"

@@ -289,6 +289,13 @@ async def chat_completions(request: Request) -> JSONResponse:
     if selection.reason != "no_plan":
         if _is_known_chat_model(selection.target):
             model = selection.target
+        elif selection.stable_target and _is_known_chat_model(selection.stable_target):
+            # The plan named an unknown target: serve the route's verified stable target.
+            model = selection.stable_target
+            selection = rollout.Selection(requested_model, "stable", model, -1, 0.0,
+                                          None, "target_unknown_fallback_stable",
+                                          selection.plan_id, selection.plan_version,
+                                          stable_target=model)
         else:
             selection = rollout.Selection(requested_model, "stable", requested_model, -1, 0.0,
                                           None, "target_unknown_fallback",
