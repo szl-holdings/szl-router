@@ -17,11 +17,11 @@ def test_projection_is_an_exact_subset_of_the_accepted_native_source(directory: 
     where = ROOT / directory
     projection = json.loads((where / "PROJECTION.json").read_text())
     upstream = json.loads((where / "SOURCE.json").read_text())
-    assert projection["canonical_token_source"] == upstream["source_commit"] == "27d12e77fc0f9f1a0e5fae8b34adf2380d51d070"
-    assert projection["bundle_commit"] == "4309f6fce89179331b0b3ed8c99494e76c5be256"
+    assert projection["canonical_token_source"] == upstream["source_commit"] == "90b1048c920ee54c35aa85cce96f9f4e06e85839"
+    assert projection["bundle_commit"] == "218476fd5eb54393eefbc153e5223c0f73194495"
     expected = {
-        "szl-tokens.css": "81f7c9baeef0b435e6e3f9d0c4e0d70e40fa17df5d1f30697f623cd3ef5f8eab",
-        "SOURCE.json": "967a77235227f1d75852fb61873e46336e67403cbc0e7e12b141e31c83fbd93d",
+        "szl-tokens.css": "94925165c9c80831cc67d6ea405ea468ab2aff57ef8474863b7431ca8391a57a",
+        "SOURCE.json": "b243c96a93ab5b78e8093ae08e098ce051c8f61b6e45b90a9ebdce32fba36924",
         "szl-icon-32.svg": "6e2b7d72a3af3d9602b79de41df0194ede6496a9661f057108ec224c0efc92e6",
     }
     assert set(projection["installed"]) == set(expected)
