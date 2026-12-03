@@ -1,25 +1,33 @@
-"""Weighted stable/canary routing with sticky hashing and an optional shadow mirror.
+"""Data-plane executor for the router_control rollout plan (ADR-0018 #3).
 
-Frontier-practices plan item #3 (draft, Saywa). Stdlib only.
+``szl_router`` only *executes* a plan that ``router_control`` publishes. It
+never reads a free-form rollout config from the environment,
+never invents weights and never promotes itself. Stdlib only.
 
-Contract
---------
-* A *route plan* maps one logical model name to a ``stable`` target and an
-  optional ``canary`` target with a weight in percent (0..100, default 1.0).
-* Selection is sticky: the bucket is ``sha256(salt | route | sticky_key)``
-  mod 10_000, so a tenant (or request id when no tenant is known) always lands
-  on the same arm while the weight is unchanged. Raising the weight only moves
-  keys stable -> canary, never canary -> stable (monotone buckets).
-* Shadow mode is OFF by default. When a plan sets ``shadow: true`` the request
-  is mirrored to the shadow target on a background thread. The mirror is
-  fire-and-forget: its response is discarded, its errors are swallowed and
-  counted, and it can never change, delay or fail the caller's answer. Only a
-  small metadata record (arm, latency, ok/error) is handed to an optional
-  observer callback; the mirrored response body is never returned.
-* Fail closed toward stable: a missing, malformed or disabled plan, a bad
-  weight, or ``SZL_ROLLOUT_KILL=1`` routes everything to stable.
-* Nothing here dispatches provider traffic by itself; the caller passes the
-  selected logical model to ``core.chat`` as before.
+Plan contract (schema ``szl.router.rollout-plan/v1``)
+-----------------------------------------------------
+``plan_id`` (owns the sticky salt), ``version`` (monotone per plan_id),
+``issued_at``, ``ttl_s``, ``salt``, ``routes`` and ``sha256`` = sha256 of the
+canonical JSON of every other field (sorted keys, compact, no NaN).
+
+Fail to stable, never last-known-canary
+---------------------------------------
+* No plan location configured: every request passes through unchanged.
+* Plan missing, unreadable JSON, bad hash, bad schema, a replayed older
+  version, a changed salt under the same plan_id, or an ``issued_at`` in the
+  future: 100% to the requested (stable) model.
+* Plan past ``issued_at + ttl_s`` (including a controller that stopped
+  republishing): 100% to that route's verified ``stable`` target.
+* Latched route (rollback): 100% stable until a human reset in router_control.
+* ``SZL_ROLLOUT_KILL=1``: 100% stable.
+
+Sticky routing: bucket = sha256(salt | route | caller_key) mod 10_000. The
+salt comes from the plan and rotates only with a new ``plan_id``. Raising the
+weight only moves keys stable -> canary (monotone buckets).
+
+Shadow is OFF unless the plan sets ``shadow: true``. The mirror is
+fire-and-forget: its body is discarded, its errors are swallowed, and it can
+never change, delay or fail the caller's answer.
 """
 
 from __future__ import annotations
@@ -31,17 +39,45 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 BUCKETS = 10_000
-DEFAULT_CANARY_WEIGHT_PCT = 1.0
 MAX_SHADOW_INFLIGHT = 8
-ENV_CONFIG = "SZL_ROLLOUT_CONFIG"
+PLAN_SCHEMA = "szl.router.rollout-plan/v1"
+# Location of the plan artefact that router_control publishes. This names a
+# file router_control writes; the data plane only verifies and executes it.
+ENV_PLAN_PATH = "SZL_ROUTER_CONTROL_PLAN_PATH"
 ENV_KILL = "SZL_ROLLOUT_KILL"
+MAX_TTL_S = 86_400.0
+MAX_CLOCK_SKEW_S = 60.0
+MIN_SALT_LEN = 16
+_ROUTE_KEYS = {"stable", "canary", "canary_weight_pct", "shadow", "shadow_target", "latch"}
+_PLAN_KEYS = {"schema", "plan_id", "version", "issued_at", "ttl_s", "salt", "routes", "sha256"}
 
 
-class RolloutConfigError(ValueError):
-    """Raised for a malformed rollout plan; callers fall back to stable."""
+class RolloutPlanError(ValueError):
+    """A plan that must not be executed. ``code`` is a short reason tag."""
+
+    def __init__(self, code: str, detail: str = "") -> None:
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+def canonical_bytes(body: Mapping[str, Any]) -> bytes:
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def plan_sha256(doc: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_bytes({k: v for k, v in doc.items() if k != "sha256"})).hexdigest()
+
+
+def _finite_number(v: Any) -> bool:
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def _nonempty_str(v: Any) -> bool:
+    return isinstance(v, str) and bool(v)
 
 
 @dataclass(frozen=True)
@@ -49,31 +85,200 @@ class RoutePlan:
     route: str
     stable: str
     canary: Optional[str] = None
-    canary_weight_pct: float = DEFAULT_CANARY_WEIGHT_PCT
+    canary_weight_pct: float = 0.0
     shadow: bool = False
     shadow_target: Optional[str] = None
-    salt: str = "szl-rollout-v1"
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.route, str) or not self.route:
-            raise RolloutConfigError("route must be a non-empty string")
-        if not isinstance(self.stable, str) or not self.stable:
-            raise RolloutConfigError("stable must be a non-empty string")
-        if self.canary is not None and (not isinstance(self.canary, str) or not self.canary):
-            raise RolloutConfigError("canary must be a non-empty string or null")
-        w = self.canary_weight_pct
-        if isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w):
-            raise RolloutConfigError("canary_weight_pct must be a finite number")
-        if not 0.0 <= float(w) <= 100.0:
-            raise RolloutConfigError("canary_weight_pct must be within 0..100")
-        if not isinstance(self.shadow, bool):
-            raise RolloutConfigError("shadow must be a boolean")
-        if self.shadow and not (self.shadow_target or self.canary):
-            raise RolloutConfigError("shadow=true needs shadow_target or canary")
+    latched: bool = False
 
     @property
     def mirror_target(self) -> Optional[str]:
         return (self.shadow_target or self.canary) if self.shadow else None
+
+
+def _route_from_mapping(route: str, raw: Any) -> RoutePlan:
+    if not _nonempty_str(route):
+        raise RolloutPlanError("bad_route", "route name must be a non-empty string")
+    if not isinstance(raw, Mapping):
+        raise RolloutPlanError("bad_route", f"{route!r} must be an object")
+    extra = set(raw) - _ROUTE_KEYS
+    if extra:
+        raise RolloutPlanError("bad_route", f"unknown keys for {route!r}: {sorted(extra)}")
+    stable, canary = raw.get("stable"), raw.get("canary")
+    weight = raw.get("canary_weight_pct", 0.0)
+    shadow, shadow_target = raw.get("shadow", False), raw.get("shadow_target")
+    latch = raw.get("latch")
+    if not _nonempty_str(stable):
+        raise RolloutPlanError("bad_route", f"{route!r}: stable must be a non-empty string")
+    if canary is not None and not _nonempty_str(canary):
+        raise RolloutPlanError("bad_route", f"{route!r}: canary must be a string or null")
+    if not _finite_number(weight) or not 0.0 <= float(weight) <= 100.0:
+        raise RolloutPlanError("bad_route", f"{route!r}: canary_weight_pct must be 0..100")
+    if not isinstance(shadow, bool):
+        raise RolloutPlanError("bad_route", f"{route!r}: shadow must be a boolean")
+    if shadow_target is not None and not _nonempty_str(shadow_target):
+        raise RolloutPlanError("bad_route", f"{route!r}: shadow_target must be a string or null")
+    if shadow and not (shadow_target or canary):
+        raise RolloutPlanError("bad_route", f"{route!r}: shadow=true needs a target")
+    if latch is not None:
+        if not (isinstance(latch, Mapping) and _nonempty_str(latch.get("latched_by"))
+                and _nonempty_str(latch.get("reason"))):
+            raise RolloutPlanError("bad_route", f"{route!r}: latch needs latched_by and reason")
+    return RoutePlan(route=route, stable=stable, canary=canary,
+                     canary_weight_pct=float(weight), shadow=shadow,
+                     shadow_target=shadow_target, latched=latch is not None)
+
+
+@dataclass(frozen=True)
+class VerifiedPlan:
+    plan_id: str
+    version: int
+    issued_at: float
+    ttl_s: float
+    salt: str
+    sha256: str
+    routes: Dict[str, RoutePlan]
+
+    @property
+    def expires_at(self) -> float:
+        return self.issued_at + self.ttl_s
+
+    def expired(self, now: float) -> bool:
+        return now >= self.expires_at
+
+
+def verify_plan(doc: Any, *, now: Optional[float] = None) -> VerifiedPlan:
+    """Verify schema and content hash. Raises ``RolloutPlanError`` on any defect.
+
+    Expiry is *not* an error here: an expired but authentic plan still names
+    the stable targets the data plane falls back to.
+    """
+    if not isinstance(doc, Mapping):
+        raise RolloutPlanError("bad_schema", "plan must be a JSON object")
+    if set(doc) != _PLAN_KEYS:
+        raise RolloutPlanError("bad_schema", f"plan keys must be exactly {sorted(_PLAN_KEYS)}")
+    if doc["schema"] != PLAN_SCHEMA:
+        raise RolloutPlanError("bad_schema", "unknown schema")
+    sha = doc["sha256"]
+    if not (isinstance(sha, str) and len(sha) == 64):
+        raise RolloutPlanError("bad_hash", "sha256 missing or malformed")
+    try:
+        actual = plan_sha256(doc)
+    except (TypeError, ValueError) as exc:
+        raise RolloutPlanError("bad_hash", f"not canonicalisable: {exc}") from None
+    if actual != sha:
+        raise RolloutPlanError("bad_hash", "sha256 does not match plan content")
+    plan_id, version = doc["plan_id"], doc["version"]
+    issued_at, ttl_s, salt = doc["issued_at"], doc["ttl_s"], doc["salt"]
+    if not _nonempty_str(plan_id):
+        raise RolloutPlanError("bad_schema", "plan_id must be a non-empty string")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise RolloutPlanError("bad_schema", "version must be an integer >= 1")
+    if not _finite_number(issued_at) or not _finite_number(ttl_s):
+        raise RolloutPlanError("bad_schema", "issued_at and ttl_s must be finite numbers")
+    if not 0.0 < float(ttl_s) <= MAX_TTL_S:
+        raise RolloutPlanError("bad_schema", f"ttl_s must be within (0, {MAX_TTL_S:g}]")
+    if not (isinstance(salt, str) and len(salt) >= MIN_SALT_LEN):
+        raise RolloutPlanError("bad_schema", f"salt must be a string of >= {MIN_SALT_LEN} chars")
+    if now is not None and float(issued_at) > now + MAX_CLOCK_SKEW_S:
+        raise RolloutPlanError("issued_in_future", "issued_at is ahead of this clock")
+    routes = doc["routes"]
+    if not isinstance(routes, Mapping):
+        raise RolloutPlanError("bad_schema", "routes must be an object")
+    return VerifiedPlan(plan_id=plan_id, version=version, issued_at=float(issued_at),
+                        ttl_s=float(ttl_s), salt=salt, sha256=sha,
+                        routes={r: _route_from_mapping(r, raw) for r, raw in routes.items()})
+
+
+PlanSource = Callable[[], Optional[bytes]]
+
+
+def file_plan_source(path: str) -> PlanSource:
+    """Read router_control's published plan file. Missing file -> ``None``."""
+
+    def read() -> Optional[bytes]:
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+
+    return read
+
+
+class PlanConsumer:
+    """Holds the last verified plan; decides whether it may be executed now."""
+
+    def __init__(self, source: PlanSource, *, clock: Callable[[], float] = time.time,
+                 refresh_interval_s: float = 1.0) -> None:
+        self._source = source
+        self._clock = clock
+        self._refresh_interval_s = refresh_interval_s
+        self._lock = threading.Lock()
+        self._plan: Optional[VerifiedPlan] = None
+        self._status = "plan_missing"
+        self._last_refresh: Optional[float] = None
+        # plan_id -> (highest version, salt) seen; rejects replays and salt swaps.
+        self._seen: Dict[str, Tuple[int, str, str]] = {}
+
+    def refresh(self, now: Optional[float] = None) -> str:
+        now = self._clock() if now is None else now
+        with self._lock:
+            self._last_refresh = now
+            try:
+                raw = self._source()
+            except OSError:
+                # Controller/source unreachable: keep the last verified plan;
+                # its ttl decides when we drop to stable.
+                self._status = "source_unreachable" if self._plan else "plan_missing"
+                return self._status
+            if raw is None:
+                self._plan, self._status = None, "plan_missing"
+                return self._status
+            try:
+                doc = json.loads(raw, parse_constant=_reject_constant)
+                plan = verify_plan(doc, now=now)
+                self._check_lineage(plan)
+            except RolloutPlanError as exc:
+                self._plan, self._status = None, f"plan_invalid:{exc.code}"
+                return self._status
+            except ValueError:
+                self._plan, self._status = None, "plan_invalid:bad_json"
+                return self._status
+            seen = self._seen.get(plan.plan_id)
+            if seen is None or plan.version > seen[0]:
+                self._seen[plan.plan_id] = (plan.version, plan.salt, plan.sha256)
+            self._plan, self._status = plan, "ok"
+            return self._status
+
+    def _check_lineage(self, plan: VerifiedPlan) -> None:
+        seen = self._seen.get(plan.plan_id)
+        if seen is None:
+            return
+        version, salt, sha = seen
+        if plan.salt != salt:
+            raise RolloutPlanError("salt_changed", "salt rotates only with a new plan_id")
+        if plan.version < version:
+            raise RolloutPlanError("version_replay", "older version of a seen plan_id")
+        if plan.version == version and plan.sha256 != sha:
+            raise RolloutPlanError("version_conflict", "same version, different content")
+
+    def current(self, now: Optional[float] = None) -> Tuple[Optional[VerifiedPlan], str]:
+        now = self._clock() if now is None else now
+        with self._lock:
+            due = (self._last_refresh is None
+                   or now - self._last_refresh >= self._refresh_interval_s
+                   or now < self._last_refresh)
+        if due:
+            self.refresh(now)
+        with self._lock:
+            plan, status = self._plan, self._status
+        if plan is not None and plan.expired(now):
+            return plan, "plan_expired"
+        return plan, status
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {name}")
 
 
 @dataclass(frozen=True)
@@ -85,6 +290,8 @@ class Selection:
     canary_weight_pct: float
     shadow_target: Optional[str]
     reason: str
+    plan_id: Optional[str] = None
+    plan_version: Optional[int] = None
 
     def as_receipt_block(self) -> Dict[str, Any]:
         return {
@@ -95,16 +302,23 @@ class Selection:
             "canary_weight_pct": self.canary_weight_pct,
             "shadow": self.shadow_target is not None,
             "reason": self.reason,
+            "plan_id": self.plan_id,
+            "plan_version": self.plan_version,
         }
 
 
-def bucket_of(route: str, sticky_key: str, salt: str = "szl-rollout-v1") -> int:
-    digest = hashlib.sha256(f"{salt}|{route}|{sticky_key}".encode("utf-8")).digest()
+def bucket_of(route: str, caller_key: str, salt: str) -> int:
+    digest = hashlib.sha256(f"{salt}|{route}|{caller_key}".encode("utf-8")).digest()
     return int.from_bytes(digest[:8], "big") % BUCKETS
 
 
-def sticky_key_for(tenant_id: Optional[str], request_id: Optional[str]) -> str:
-    """Tenant id wins (per-tenant stickiness); else request id; else a fixed key."""
+def caller_key_for(tenant_id: Optional[str] = None, request_id: Optional[str] = None) -> str:
+    """The caller key that is salted and hashed into a bucket.
+
+    Tenant id (``x-szl-tenant``) gives per-tenant stickiness; without it the
+    request id is used. The operator bearer token is shared, so it is *not* a
+    caller key (it would put every caller in one bucket).
+    """
     if tenant_id:
         return f"t:{tenant_id}"
     if request_id:
@@ -112,79 +326,49 @@ def sticky_key_for(tenant_id: Optional[str], request_id: Optional[str]) -> str:
     return "anon"
 
 
-def plan_from_mapping(route: str, raw: Mapping[str, Any]) -> RoutePlan:
-    if not isinstance(raw, Mapping):
-        raise RolloutConfigError(f"plan for {route!r} must be an object")
-    allowed = {"stable", "canary", "canary_weight_pct", "shadow", "shadow_target", "salt"}
-    extra = set(raw) - allowed
-    if extra:
-        raise RolloutConfigError(f"unknown plan keys for {route!r}: {sorted(extra)}")
-    return RoutePlan(
-        route=route,
-        stable=raw.get("stable"),
-        canary=raw.get("canary"),
-        canary_weight_pct=raw.get("canary_weight_pct", DEFAULT_CANARY_WEIGHT_PCT),
-        shadow=raw.get("shadow", False),
-        shadow_target=raw.get("shadow_target"),
-        salt=raw.get("salt", "szl-rollout-v1"),
-    )
-
-
-def load_plans(source: Optional[str] = None) -> Dict[str, RoutePlan]:
-    """Load plans from a JSON file path (or ``$SZL_ROLLOUT_CONFIG``).
-
-    Unset -> no plans (every model passes through unchanged). Malformed ->
-    ``RolloutConfigError``; the router should refuse to start rather than
-    guess (fail closed at boot, never at request time).
-    """
-    path = source if source is not None else os.environ.get(ENV_CONFIG, "").strip()
-    if not path:
-        return {}
-    with open(path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    routes = data.get("routes") if isinstance(data, dict) else None
-    if not isinstance(routes, dict):
-        raise RolloutConfigError("rollout config needs a top-level 'routes' object")
-    return {name: plan_from_mapping(name, raw) for name, raw in routes.items()}
-
-
 class Rollout:
-    """Holds plans and current weights; the promotion controller mutates weights."""
+    """Executes the current verified plan. Holds no weights of its own."""
 
-    def __init__(self, plans: Optional[Mapping[str, RoutePlan]] = None) -> None:
-        self._lock = threading.Lock()
-        self._plans: Dict[str, RoutePlan] = dict(plans or {})
+    def __init__(self, consumer: Optional[PlanConsumer] = None) -> None:
+        self._consumer = consumer
 
-    def plans(self) -> Dict[str, RoutePlan]:
-        with self._lock:
-            return dict(self._plans)
+    @classmethod
+    def from_env(cls) -> "Rollout":
+        path = os.environ.get(ENV_PLAN_PATH, "").strip()
+        return cls(PlanConsumer(file_plan_source(path)) if path else None)
 
-    def set_canary_weight(self, route: str, weight_pct: float) -> RoutePlan:
-        with self._lock:
-            old = self._plans[route]
-            new = RoutePlan(route=old.route, stable=old.stable, canary=old.canary,
-                            canary_weight_pct=weight_pct, shadow=old.shadow,
-                            shadow_target=old.shadow_target, salt=old.salt)
-            self._plans[route] = new
-            return new
+    @property
+    def enabled(self) -> bool:
+        return self._consumer is not None
 
-    def select(self, route: str, *, tenant_id: Optional[str] = None,
-               request_id: Optional[str] = None) -> Selection:
-        with self._lock:
-            plan = self._plans.get(route)
-        if plan is None:
+    def select(self, route: str, *, caller_key: str = "anon",
+               now: Optional[float] = None) -> Selection:
+        if self._consumer is None:
             return Selection(route, "stable", route, -1, 0.0, None, "no_plan")
+        plan, status = self._consumer.current(now)
+        pid = plan.plan_id if plan else None
+        ver = plan.version if plan else None
+        if plan is None:
+            # Missing / invalid plan: nothing trustworthy -> requested (stable) model.
+            return Selection(route, "stable", route, -1, 0.0, None, status)
+        rp = plan.routes.get(route)
+        if rp is None:
+            return Selection(route, "stable", route, -1, 0.0, None, "route_not_in_plan", pid, ver)
+        if status != "ok" and status != "source_unreachable":
+            # Expired: verified stable target, never the cached canary weight.
+            return Selection(route, "stable", rp.stable, -1, 0.0, None, status, pid, ver)
         if os.environ.get(ENV_KILL, "").strip() == "1":
-            return Selection(route, "stable", plan.stable, -1, 0.0, None, "kill_switch")
-        key = sticky_key_for(tenant_id, request_id)
-        b = bucket_of(route, key, plan.salt)
-        threshold = int(round(float(plan.canary_weight_pct) * BUCKETS / 100.0))
-        if plan.canary and b < threshold:
-            return Selection(route, "canary", plan.canary, b, float(plan.canary_weight_pct),
-                             plan.mirror_target if plan.mirror_target != plan.canary else None,
-                             "weighted")
-        return Selection(route, "stable", plan.stable, b, float(plan.canary_weight_pct),
-                         plan.mirror_target, "weighted" if plan.canary else "stable_only")
+            return Selection(route, "stable", rp.stable, -1, 0.0, None, "kill_switch", pid, ver)
+        if rp.latched:
+            return Selection(route, "stable", rp.stable, -1, 0.0, None, "latched", pid, ver)
+        b = bucket_of(route, caller_key, plan.salt)
+        threshold = int(round(rp.canary_weight_pct * BUCKETS / 100.0))
+        if rp.canary and b < threshold:
+            mirror = rp.mirror_target if rp.mirror_target != rp.canary else None
+            return Selection(route, "canary", rp.canary, b, rp.canary_weight_pct, mirror,
+                             "weighted", pid, ver)
+        return Selection(route, "stable", rp.stable, b, rp.canary_weight_pct, rp.mirror_target,
+                         "weighted" if rp.canary else "stable_only", pid, ver)
 
 
 @dataclass

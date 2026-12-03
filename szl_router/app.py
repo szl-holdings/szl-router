@@ -59,11 +59,12 @@ async def _lifespan(_app: "FastAPI"):
 
 app = FastAPI(title="SZL Router", version="1.0", lifespan=_lifespan)
 
-# Staged rollout (plan item #3). Unset SZL_ROLLOUT_CONFIG -> no plans, every
-# request is served exactly as before. A malformed plan raises here, so the
-# process refuses to boot instead of guessing a split (fail closed at boot).
-# Shadow mirroring is OFF unless a plan sets shadow: true.
-_ROLLOUT = rollout.Rollout(rollout.load_plans())
+# Staged rollout (ADR-0018 #3). router_control is the single writer of a
+# versioned, hashed, TTL'd plan; this process only verifies and executes it.
+# No plan location -> every request is served exactly as before. A missing,
+# expired, bad-hash or replayed plan -> 100% stable (see rollout.py).
+# Shadow mirroring is OFF unless the published plan sets shadow: true.
+_ROLLOUT = rollout.Rollout.from_env()
 _SHADOW = rollout.ShadowMirror(
     lambda target, payload: core.chat(target, payload["messages"],
                                       temperature=payload.get("temperature"),
@@ -281,15 +282,17 @@ async def chat_completions(request: Request) -> JSONResponse:
     requested_model = model
     selection = _ROLLOUT.select(
         model,
-        tenant_id=_header_id(request, "x-szl-tenant"),
-        request_id=_header_id(request, "x-request-id") or uuid.uuid4().hex,
+        caller_key=rollout.caller_key_for(
+            _header_id(request, "x-szl-tenant"),
+            _header_id(request, "x-request-id") or uuid.uuid4().hex),
     )
     if selection.reason != "no_plan":
         if _is_known_chat_model(selection.target):
             model = selection.target
         else:
             selection = rollout.Selection(requested_model, "stable", requested_model, -1, 0.0,
-                                          None, "target_unknown_fallback")
+                                          None, "target_unknown_fallback",
+                                          selection.plan_id, selection.plan_version)
     # Bind the exact finite-JSON request BEFORE any model dispatch or payment.
     # Reject unsupported Python/NaN payloads instead of serving a response
     # whose claimed request digest would be ambiguous or impossible to mint.

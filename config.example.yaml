@@ -79,13 +79,19 @@ server:
   port_env: PORT                 # default 8099
   auth_token_env: SZL_ROUTER_TOKEN   # required; unset -> 503 unless SZL_ROUTER_ALLOW_NO_AUTH=1
 
-# Staged rollout (plan item #3). Lives in a JSON file named by SZL_ROLLOUT_CONFIG
-# (JSON so the package stays stdlib-only). Unset = no plans = no change.
-# Shadow is OFF unless a plan sets "shadow": true. SZL_ROLLOUT_KILL=1 sends all
-# traffic to stable. Example file content:
-#   {"routes": {"szl-fast": {"stable": "szl-fast", "canary": "szl-large",
-#                            "canary_weight_pct": 1.0, "shadow": false}}}
-# Sticky key: x-szl-tenant header, else x-request-id, else a fresh uuid per call.
-# router_control/promotion.py moves canary_weight_pct 1 -> 10 -> 50 -> 100 only
-# when every SLO and held-out check PASSes with full samples, and never past
-# max_auto_stage_pct (default 1.0) without a named approval. Any FAIL -> weight 0.
+# Staged rollout (ADR-0018 #3). router_control is the single writer of the
+# rollout plan (router_control/rollout_plan.py PlanPublisher). It publishes a
+# versioned, sha256-hashed, TTL'd JSON plan to the path the data plane reads
+# from SZL_ROUTER_CONTROL_PLAN_PATH; szl_router only verifies and executes it.
+# Unset path = no plan = no change. Missing / expired / bad-hash / replayed
+# plan = 100% stable (never last-known-canary). SZL_ROLLOUT_KILL=1 = 100% stable.
+# Shadow is OFF unless the published plan sets it. Example route entry:
+#   "szl-fast": {"stable": "szl-fast", "canary": "szl-large",
+#                "canary_weight_pct": 1.0, "shadow": false,
+#                "shadow_target": null, "latch": null}
+# Sticky key: sha256(plan salt | route | x-szl-tenant, else x-request-id).
+# The salt rotates only with a new plan_id. A rollback latches the route at
+# weight 0 (latched_by + reason) until a named human resets it.
+# router_control/promotion.py moves the weight 1 -> 10 -> 50 -> 100 only when
+# every SLO and held-out check PASSes with full samples, and never past
+# max_auto_stage_pct (default 1.0) without a named approval.

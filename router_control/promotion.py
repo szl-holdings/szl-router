@@ -1,7 +1,7 @@
 """Canary promotion / auto-rollback controller (frontier-practices plan item #3, draft).
 
 Stdlib only. A pure state machine plus a small actuator that moves a
-``szl_router.rollout.Rollout`` weight.
+weight in ``router_control.rollout_plan.PlanPublisher``.
 
 Inputs per evaluation window (``Evidence``): for both arms, request count,
 error count and p95 latency; optionally refusal rate; and a held-out eval delta
@@ -270,15 +270,22 @@ def verify_chain(decisions: Sequence[Decision]) -> bool:
     return True
 
 
-def apply_decision(decision: Decision, rollout: Any) -> float:
-    """Actuate a decision on a ``Rollout``: rollback -> weight 0; step -> new stage.
+def apply_decision(decision: Decision, publisher: Any, *,
+                   approved_by: Optional[str] = None) -> float:
+    """Actuate a decision on router_control's ``PlanPublisher``.
 
-    HOLD leaves weights untouched. Returns the weight now in force.
+    ROLLBACK -> ``publisher.rollback`` (weight 0, latched until a human
+    reset); PROMOTE_STEP -> new stage weight (the publisher still refuses a
+    weight above its ``max_auto_stage_pct`` without ``approved_by``); HOLD
+    leaves the plan untouched. Returns the weight now in the plan. The caller
+    republishes the plan afterwards; the data plane never changes weights.
     """
     if decision.verdict == VERDICT_ROLLBACK:
-        rollout.set_canary_weight(decision.route, 0.0)
+        publisher.rollback(decision.route, latched_by="router_control.promotion",
+                           reason=",".join(decision.reasons) or "rollback")
         return 0.0
     if decision.verdict == VERDICT_PROMOTE:
-        rollout.set_canary_weight(decision.route, decision.stage_after_pct)
-        return decision.stage_after_pct
-    return float(rollout.plans()[decision.route].canary_weight_pct)
+        return publisher.set_canary_weight(decision.route, decision.stage_after_pct,
+                                           approved_by=approved_by)
+    state = publisher.plans()[decision.route]
+    return 0.0 if state.latch else float(state.canary_weight_pct)
