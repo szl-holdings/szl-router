@@ -1,0 +1,224 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Config-selected SaladCloud serving backend (inference.a-11-oy.com router).
+
+Laptop Ollama (box_gpu) stays the default and the fallback. Salad is used only
+when SZL_ROUTER_BACKEND=salad, and a Salad selection with a missing URL, key or
+model fails closed before any upstream is contacted. All values here are
+synthetic; no network leaves the process.
+"""
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+import szl_router.app as app_mod
+from szl_router import core
+
+MESSAGES = [{"role": "user", "content": "hello"}]
+CHAT_OK = {"choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop"}]}
+
+SALAD_ENVS = ("SZL_ROUTER_BACKEND", "SZL_SALAD_SERVING_BASE_URL",
+              "SZL_SALAD_SERVING_API_KEY", "SZL_SALAD_SERVING_MODEL")
+
+
+@pytest.fixture(autouse=True)
+def hermetic(monkeypatch):
+    envs = {e for p in core.PROVIDERS.values() for e in (p.base_url_env, p.key_env) if e}
+    for e in envs | set(SALAD_ENVS) | {"SZL_ROUTER_TOKEN", "SZL_ROUTER_ALLOW_NO_AUTH"}:
+        monkeypatch.delenv(e, raising=False)
+    # Laptop Ollama armed exactly as the laptop launcher arms box_gpu.
+    monkeypatch.setenv("A11OY_MODEL_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("A11OY_GPU_TOKEN", "placeholder")
+
+
+@pytest.fixture()
+def upstream(monkeypatch):
+    calls = []
+    behaviour = {"salad": "ok"}
+
+    def fake_post(provider, payload, timeout):
+        calls.append((provider.name, payload["model"], core._upstream_headers(provider)))
+        if provider.name == "salad" and behaviour["salad"] == "fail":
+            raise OSError("salad down")
+        return dict(CHAT_OK)
+
+    monkeypatch.setattr(core, "_post_chat", fake_post)
+    return calls, behaviour
+
+
+def arm_salad(monkeypatch, url="https://salad-serving.example.salad.cloud"):
+    monkeypatch.setenv("SZL_ROUTER_BACKEND", "salad")
+    monkeypatch.setenv("SZL_SALAD_SERVING_BASE_URL", url)
+    monkeypatch.setenv("SZL_SALAD_SERVING_API_KEY", "synthetic-salad-key")
+    monkeypatch.setenv("SZL_SALAD_SERVING_MODEL", "szl-salad-model")
+
+
+def test_default_backend_is_laptop_and_routes_unchanged(upstream):
+    calls, _ = upstream
+    assert core.selected_backend() == "laptop"
+    result = core.chat("szl-large", MESSAGES)
+    assert result["x_szl_provenance"]["provider"] == "box_gpu"
+    assert [c[0] for c in calls] == ["box_gpu"]
+
+
+def test_salad_env_present_but_not_selected_never_routes_to_salad(upstream, monkeypatch):
+    calls, _ = upstream
+    monkeypatch.setenv("SZL_SALAD_SERVING_BASE_URL", "https://x.example.salad.cloud")
+    monkeypatch.setenv("SZL_SALAD_SERVING_API_KEY", "synthetic-salad-key")
+    monkeypatch.setenv("SZL_SALAD_SERVING_MODEL", "szl-salad-model")
+    core.chat("szl-large", MESSAGES)
+    assert [c[0] for c in calls] == ["box_gpu"]
+
+
+def test_direct_salad_override_refused_unless_selected(upstream):
+    calls, _ = upstream
+    with pytest.raises(core.BackendConfigError):
+        core.chat("salad:anything", MESSAGES)
+    assert calls == []
+
+
+def test_selected_salad_goes_first_with_salad_api_key_header(upstream, monkeypatch):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    result = core.chat("szl-large", MESSAGES)
+    prov = result["x_szl_provenance"]
+    assert prov["provider"] == "salad"
+    assert prov["upstream_model"] == "szl-salad-model"
+    assert prov["sovereign"] is False
+    assert prov["tier"] == "salad-serving"
+    assert prov["cost"]["amount_usd"] is None
+    name, model, headers = calls[0]
+    assert (name, model) == ("salad", "szl-salad-model")
+    assert headers.get("Salad-Api-Key") == "synthetic-salad-key"
+    assert "Authorization" not in headers
+
+
+def test_salad_failure_falls_back_to_laptop_ollama(upstream, monkeypatch):
+    calls, behaviour = upstream
+    behaviour["salad"] = "fail"
+    arm_salad(monkeypatch)
+    result = core.chat("szl-large", MESSAGES)
+    assert result["x_szl_provenance"]["provider"] == "box_gpu"
+    names = [c[0] for c in calls]
+    assert names[0] == "salad" and names[-1] == "box_gpu"
+    trail = [(a["provider"], a["ok"]) for a in result["x_szl_provenance"]["attempts"]]
+    assert ("salad", False) in trail and ("box_gpu", True) in trail
+
+
+@pytest.mark.parametrize("missing", ["SZL_SALAD_SERVING_BASE_URL",
+                                     "SZL_SALAD_SERVING_API_KEY",
+                                     "SZL_SALAD_SERVING_MODEL"])
+def test_selected_salad_missing_config_fails_closed(upstream, monkeypatch, missing):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    monkeypatch.delenv(missing)
+    with pytest.raises(core.BackendConfigError) as raised:
+        core.chat("szl-large", MESSAGES)
+    assert missing in str(raised.value)
+    assert calls == []  # laptop fallback NOT used when Salad is misconfigured
+
+
+def test_selected_salad_http_url_fails_closed(upstream, monkeypatch):
+    calls, _ = upstream
+    arm_salad(monkeypatch, url="http://salad-serving.example.salad.cloud")
+    with pytest.raises(core.BackendConfigError):
+        core.chat("szl-large", MESSAGES)
+    assert calls == []
+
+
+def test_unknown_backend_selector_fails_closed(upstream, monkeypatch):
+    calls, _ = upstream
+    monkeypatch.setenv("SZL_ROUTER_BACKEND", "massed")
+    with pytest.raises(core.BackendConfigError):
+        core.chat("szl-large", MESSAGES)
+    assert calls == []
+
+
+def test_backend_state_reports_names_not_values(monkeypatch):
+    arm_salad(monkeypatch)
+    state = core.salad_backend_state()
+    text = repr(state)
+    assert "synthetic-salad-key" not in text
+    assert "salad-serving.example" not in text
+    assert state["selected"] == "salad"
+    assert state["salad"]["configured"] is True
+    assert state["salad"]["key_env"] == "SZL_SALAD_SERVING_API_KEY"
+
+
+@pytest.fixture()
+def client():
+    with TestClient(app_mod.app) as c:
+        yield c
+
+
+def test_http_chat_stays_closed_without_router_token_even_with_salad(client, monkeypatch, upstream):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    r = client.post("/v1/chat/completions",
+                    json={"model": "szl-large", "messages": MESSAGES})
+    assert r.status_code == 503
+    assert calls == []
+
+
+def test_http_misconfigured_salad_is_502_with_reason(client, monkeypatch, upstream):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    monkeypatch.delenv("SZL_SALAD_SERVING_API_KEY")
+    monkeypatch.setenv("SZL_ROUTER_TOKEN", "synthetic-router-token")
+    r = client.post("/v1/chat/completions",
+                    json={"model": "szl-large", "messages": MESSAGES},
+                    headers={"Authorization": "Bearer synthetic-router-token"})
+    assert r.status_code == 502
+    assert "not configured" in r.json()["error"]["message"]
+    assert calls == []
+
+
+def test_backend_health_config_view_is_open_and_probe_needs_token(client, monkeypatch):
+    arm_salad(monkeypatch)
+    r = client.get("/healthz/backends")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["selected"] == "salad"
+    assert body["salad_probe"] == {"verdict": "NOT_PROBED"}
+    assert "synthetic-salad-key" not in r.text
+    r = client.get("/healthz/backends?probe=1")
+    assert r.status_code == 503  # router token unset -> fail closed
+
+
+def test_probe_reports_model_listed(monkeypatch):
+    arm_salad(monkeypatch)
+    seen = {}
+
+    class Resp:
+        status = 200
+
+        def read(self, n=-1):
+            return b'{"object":"list","data":[{"id":"szl-salad-model"}]}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout):
+        seen["url"] = req.full_url
+        seen["headers"] = {k.lower(): v for k, v in req.header_items()}
+        return Resp()
+
+    monkeypatch.setattr(core._NO_REDIRECT_OPENER, "open", fake_urlopen)
+    out = core.probe_salad_upstream()
+    assert out["verdict"] == "OK"
+    assert out["model_listed"] is True
+    assert seen["url"].endswith("/v1/models")
+    assert seen["headers"].get("salad-api-key") == "synthetic-salad-key"
+    assert "synthetic-salad-key" not in repr(out)
+
+
+def test_probe_not_configured_makes_no_call(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("network call attempted")
+
+    monkeypatch.setattr(core._NO_REDIRECT_OPENER, "open", boom)
+    assert core.probe_salad_upstream()["verdict"] == "NOT_CONFIGURED"

@@ -75,6 +75,16 @@ logical_models:
 embed_models:
   bge-large:  [omen_gpu, box_gpu, nvidia_gpu]
 
+# Config-selected backend (docs/SALAD_SERVING_BACKEND.md). Names only.
+backend:
+  selector_env: SZL_ROUTER_BACKEND          # unset|laptop (default) | salad
+  salad:
+    base_url_env: SZL_SALAD_SERVING_BASE_URL  # https://<domain>.salad.cloud[/v1]
+    key_env: SZL_SALAD_SERVING_API_KEY        # sent as Salad-Api-Key
+    model_env: SZL_SALAD_SERVING_MODEL        # upstream model id on Salad
+    # Selected but missing any of the three -> fail closed (no laptop fallback).
+    # Selected and Salad fails at call time -> laptop Ollama (box_gpu) fallback.
+
 server:
   port_env: PORT                 # default 8099
   auth_token_env: SZL_ROUTER_TOKEN   # required; unset -> 503 unless SZL_ROUTER_ALLOW_NO_AUTH=1
