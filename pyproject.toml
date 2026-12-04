@@ -15,8 +15,10 @@ authors = [{ name = "SZL Holdings" }]
 # httpx 0.28 removed; 0.44.0 added client=), and fastapi 0.115.7 is the first release whose
 # starlette range reaches 0.44. fastapi excludes pydantic 2.0.0, 2.0.1 and 2.1.0, so
 # 2.0.2 is the lowest pydantic that installs with it.
+# FastAPI is pinned to 0.141.1 because the later 0.165.x telemetry path calls the
+# installed OpenTelemetry logger with an incompatible signature in the supported CI stack.
 dependencies = [
-  "fastapi>=0.115.7",
+  "fastapi==0.141.1",
   "uvicorn[standard]>=0.27",
   "httpx>=0.28",
   "pydantic>=2.0.2",
