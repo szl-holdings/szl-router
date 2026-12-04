@@ -88,3 +88,23 @@ backend:
 server:
   port_env: PORT                 # default 8099
   auth_token_env: SZL_ROUTER_TOKEN   # required; unset -> 503 unless SZL_ROUTER_ALLOW_NO_AUTH=1
+
+# Staged rollout (ADR-0018 #3). router_control is the single writer of the
+# rollout plan (router_control/rollout_plan.py PlanPublisher). It publishes a
+# versioned, sha256-hashed, TTL'd JSON plan to the path the data plane reads
+# from SZL_ROUTER_CONTROL_PLAN_PATH; szl_router only verifies and executes it.
+# The plan hash is integrity only. Set SZL_ROLLOUT_PLAN_MAC_KEY (shared secret, >= 16 bytes,
+# same value as the publisher's mac_key) to require an HMAC; without it the data plane refuses
+# any route above 1% canary weight.
+# Unset path = no plan = no change. Missing / expired / bad-hash / replayed
+# plan = 100% stable (never last-known-canary). SZL_ROLLOUT_KILL=1 = 100% stable.
+# Shadow is OFF unless the published plan sets it. Example route entry:
+#   "szl-fast": {"stable": "szl-fast", "canary": "szl-large",
+#                "canary_weight_pct": 1.0, "shadow": false,
+#                "shadow_target": null, "latch": null}
+# Sticky key: sha256(plan salt | route | x-szl-tenant, else x-request-id).
+# The salt rotates only with a new plan_id. A rollback latches the route at
+# weight 0 (latched_by + reason) until a named human resets it.
+# router_control/promotion.py moves the weight 1 -> 10 -> 50 -> 100 only when
+# every SLO and held-out check PASSes with full samples, and never past
+# max_auto_stage_pct (default 1.0) without a named approval.
