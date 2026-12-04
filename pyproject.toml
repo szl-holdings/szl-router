@@ -13,15 +13,14 @@ authors = [{ name = "SZL Holdings" }]
 # Floors are the lowest versions that the ci.yml floors job installs together and tests.
 # The tests' TestClient calls need starlette>=0.44.0 (0.37.2 stopped passing app=, which
 # httpx 0.28 removed; 0.44.0 added client=), and fastapi 0.115.7 is the first release whose
-# starlette range reaches 0.44. fastapi excludes pydantic 2.0.0, 2.0.1 and 2.1.0, so
-# 2.0.2 is the lowest pydantic that installs with it.
+# starlette range reaches 0.44. FastAPI 0.141.1 requires pydantic>=2.9.0, so that is the declared compatible minimum.
 # FastAPI is pinned to 0.141.1 because the later 0.165.x telemetry path calls the
 # installed OpenTelemetry logger with an incompatible signature in the supported CI stack.
 dependencies = [
   "fastapi==0.141.1",
   "uvicorn[standard]>=0.27",
   "httpx>=0.28",
-  "pydantic>=2.0.2",
+  "pydantic>=2.9.0",
 ]
 
 [project.optional-dependencies]
