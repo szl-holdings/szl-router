@@ -1,9 +1,11 @@
-fastapi>=0.115.7
+fastapi==0.141.1
 uvicorn[standard]>=0.27
 httpx>=0.28
 pydantic>=2.0.2
 # Same requirements as pyproject.toml [project].dependencies: router_control/app.py
 # imports httpx and pydantic at module scope. tests/test_dependency_contract.py checks it.
+# FastAPI is pinned to the verified CI compatibility release. Later 0.165.x releases
+# currently call the installed OpenTelemetry logger with an incompatible signature.
 # Signed receipts (x-szl-receipt) are OPTIONAL — not installed by
 # this file. Enable them with the `sign` extra:
 #   pip install "szl-receipt-dsse>=0.3.3"   (PyPI dist; the import name stays szl_receipt)
