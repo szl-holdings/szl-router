@@ -32,6 +32,7 @@ import os
 import random
 import re
 import struct
+import sys
 import threading
 import time
 import urllib.error
@@ -1049,6 +1050,33 @@ def resolve_routes(model: str) -> List[Route]:
 # Documented fallback only — real deployments set SZL_RECEIPT_SINK.
 _RECEIPT_SINK_FALLBACK = "https://szlholdings-a11oy.hf.space/api/lake/v1"
 
+# Visibility for the unset-sink skip (ADR-0020): counted on every skip, logged
+# once per process. The skip itself is unchanged: still a no-op, still never
+# contacts _RECEIPT_SINK_FALLBACK.
+_RECEIPT_SINK_UNSET_LOCK = threading.Lock()
+_RECEIPT_SINK_UNSET_COUNT = 0
+_RECEIPT_SINK_UNSET_LOGGED = False
+
+
+def receipt_sink_unset_count() -> int:
+    """Number of route-receipt emits skipped because SZL_RECEIPT_SINK was unset."""
+    with _RECEIPT_SINK_UNSET_LOCK:
+        return _RECEIPT_SINK_UNSET_COUNT
+
+
+def _note_receipt_sink_unset() -> None:
+    global _RECEIPT_SINK_UNSET_COUNT, _RECEIPT_SINK_UNSET_LOGGED
+    with _RECEIPT_SINK_UNSET_LOCK:
+        _RECEIPT_SINK_UNSET_COUNT += 1
+        if _RECEIPT_SINK_UNSET_LOGGED:
+            return
+        _RECEIPT_SINK_UNSET_LOGGED = True
+    print(
+        "[szl-router] receipt emit skipped: SZL_RECEIPT_SINK unset "
+        "(delivery_state=NOT_CONFIGURED; documented fallback is not auto-contacted)",
+        file=sys.stderr,
+    )
+
 
 def _emit_route_receipt(
     *,
@@ -1063,9 +1091,11 @@ def _emit_route_receipt(
     timeout; every error is swallowed. A sink hiccup never blocks or breaks
     routing. No-op when SZL_RECEIPT_SINK is unset — the fallback URL is only a
     documented default and is never contacted unless the env var is set.
+    The skip is counted (receipt_sink_unset_count()) and logged once on stderr.
     """
     sink = os.environ.get("SZL_RECEIPT_SINK")
     if not sink:
+        _note_receipt_sink_unset()
         return
     prov_dict = provenance.to_dict() if provenance is not None else {}
     served_by = prov_dict.get("served_by")
