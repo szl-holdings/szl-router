@@ -509,16 +509,30 @@ def selected_backend() -> str:
 
 def _salad_url_problem(url: str) -> Optional[str]:
     """Salad Container Gateway is HTTPS-only; refuse anything else, and refuse
-    credentials embedded in the URL (they would leak into logs/provenance)."""
+    credentials embedded in the URL (they would leak into logs/provenance).
+    Malformed URLs are configuration problems, never call-time failures:
+    urlsplit and the hostname/port properties can raise ValueError, which
+    must surface here instead of escaping as a transport error."""
     if not url:
         return "SZL_SALAD_SERVING_BASE_URL unset"
-    parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" or not parts.hostname:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "SZL_SALAD_SERVING_BASE_URL has an invalid hostname or port"
+    if parts.scheme != "https" or not hostname:
         return "SZL_SALAD_SERVING_BASE_URL must be an https:// URL"
+    if any(c.isspace() for c in hostname):
+        return "SZL_SALAD_SERVING_BASE_URL must have a valid hostname"
+    if port is not None and not 1 <= port <= 65535:
+        return "SZL_SALAD_SERVING_BASE_URL port must be between 1 and 65535"
     if parts.username is not None or parts.password is not None:
         return "SZL_SALAD_SERVING_BASE_URL must not embed credentials"
     if parts.query or parts.fragment:
         return "SZL_SALAD_SERVING_BASE_URL must not carry a query or fragment"
+    if parts.path not in ("", "/v1"):
+        return "SZL_SALAD_SERVING_BASE_URL must point at the /v1 API root"
     return None
 
 
@@ -652,7 +666,8 @@ def apply_backend_selection(model: str, routes: List[Route]) -> List[Route]:
 
     laptop (default): routes unchanged, except a direct salad:<model> override
       is refused (Salad is config-selected only).
-    salad: [("salad", SZL_SALAD_SERVING_MODEL)] first, then the laptop routes.
+    salad: [("salad", SZL_SALAD_SERVING_MODEL)] first, then only the laptop
+      Ollama route (box_gpu); grid/paid routes are never Salad fallbacks.
       For a direct salad:<model> override the caller's upstream model is kept.
       Missing/invalid Salad config raises BackendConfigError (fail closed)."""
     backend = selected_backend()
@@ -674,7 +689,9 @@ def apply_backend_selection(model: str, routes: List[Route]) -> List[Route]:
     salad_model = _salad_ready_or_raise(model)
     if direct_salad:
         return routes
-    rest = [r for r in routes if r[0] != SALAD_PROVIDER]
+    # Only the laptop Ollama route (box_gpu) is an eligible Salad fallback:
+    # grid and paid routes are never contacted on the Salad path.
+    rest = [r for r in routes if r[0] != SALAD_PROVIDER and r[0] == "box_gpu"]
     return [(SALAD_PROVIDER, salad_model)] + rest
 
 
@@ -979,8 +996,13 @@ def _post_with_retry(poster, provider: Provider, payload: Dict[str, Any],
     if budget is None:
         if on_attempt is not None:
             raise ValueError("on_attempt requires a request budget")
+        # Salad serving is config-selected with a single transport attempt:
+        # a call-time failure falls back to the laptop immediately; the
+        # Salad route never gets same-provider retries.
+        max_attempts = (1 if provider is not None and provider.name == SALAD_PROVIDER
+                        else _RETRY_MAX_ATTEMPTS)
         last_exc: Exception
-        for attempt in range(_RETRY_MAX_ATTEMPTS):
+        for attempt in range(max_attempts):
             try:
                 return poster(provider, payload, timeout)
             except urllib.error.HTTPError as e:
@@ -989,7 +1011,7 @@ def _post_with_retry(poster, provider: Provider, payload: Dict[str, Any],
                     raise  # permanent (e.g. 400/401/404) — fail through now
             except (http.client.HTTPException, OSError) as e:
                 last_exc = e  # connection-level blip — retryable
-            if attempt + 1 >= _RETRY_MAX_ATTEMPTS:
+            if attempt + 1 >= max_attempts:
                 break
             delay = _retry_delay(attempt, last_exc)
             if delay is None:

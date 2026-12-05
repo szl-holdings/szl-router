@@ -78,12 +78,22 @@ embed_models:
 # Config-selected backend (docs/SALAD_SERVING_BACKEND.md). Names only.
 backend:
   selector_env: SZL_ROUTER_BACKEND          # unset|laptop (default) | salad
+  # Salad selection puts Salad first. Its ONLY ordinary call-time fallback is
+  # the logical model's box_gpu (laptop Ollama) route, if present; nvidia_gpu,
+  # omen_gpu, free-grid, and paid routes are not implicit Salad fallbacks.
+  # A direct salad:<model> override is refused unless Salad is selected. When
+  # selected, it uses <model> on one Salad route and has NO fallback.
   salad:
-    base_url_env: SZL_SALAD_SERVING_BASE_URL  # https://<domain>.salad.cloud[/v1]
-    key_env: SZL_SALAD_SERVING_API_KEY        # sent as Salad-Api-Key
-    model_env: SZL_SALAD_SERVING_MODEL        # upstream model id on Salad
-    # Selected but missing any of the three -> fail closed (no laptop fallback).
-    # Selected and Salad fails at call time -> laptop Ollama (box_gpu) fallback.
+    base_url_env: SZL_SALAD_SERVING_BASE_URL
+    # URL contract: https://host[:port] or https://host[:port]/v1.
+    # Bare host -> /v1; trailing slashes stripped. Chat and probe share this base.
+    # Reject userinfo, query/fragment, other paths, invalid host/port, and all
+    # malformed URLs as configuration errors before any upstream request.
+    key_env: SZL_SALAD_SERVING_API_KEY       # sent as Salad-Api-Key; blank/whitespace = unset
+    model_env: SZL_SALAD_SERVING_MODEL       # upstream model id for ordinary Salad selection
+    # Selected but missing/invalid any of the three -> fail closed: no upstream
+    # request and no laptop fallback. Selected and Salad fails at call time ->
+    # box_gpu only, as described above. Direct salad:<model> never falls back.
 
 server:
   port_env: PORT                 # default 8099
