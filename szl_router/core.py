@@ -233,6 +233,23 @@ PROVIDERS: Dict[str, Provider] = {
         energy_source="grid",
         note="Kimi paid cloud. kimi-k3.1-pro owner-qualified 2026-11-19 (strict pre-call USD reservation); other Kimi models stay blocked paid-grid.",
     ),
+    # --- config-selected SaladCloud serving upstream (org alloyscape) ---------
+    # Inert unless the operator selects it with SZL_ROUTER_BACKEND=salad. It is
+    # never added to the default logical routes, and a direct salad:<model>
+    # override is refused unless salad is the selected backend. Rented Salad
+    # GPUs are NOT own metal, so sovereign stays false.
+    "salad": Provider(
+        name="salad",
+        base_url_env="SZL_SALAD_SERVING_BASE_URL",
+        base_url_default="",
+        key_env="SZL_SALAD_SERVING_API_KEY",
+        sovereign=False,
+        energy_source="grid",
+        note="SaladCloud (org alloyscape) OpenAI-compatible serving endpoint. "
+             "Config-selected only (SZL_ROUTER_BACKEND=salad); needs URL, key and "
+             "SZL_SALAD_SERVING_MODEL or the call fails closed. Laptop Ollama "
+             "(box_gpu) stays the default and the fallback. Key sent as Salad-Api-Key.",
+    ),
 }
 
 
@@ -339,6 +356,7 @@ EMBED_ROUTES: Dict[str, List[Route]] = {
 DEFAULT_MODEL = "szl-large"
 
 
+
 # ---------------------------------------------------------------------------
 # Provenance + result types
 # ---------------------------------------------------------------------------
@@ -417,6 +435,11 @@ QUALIFIED_PAID_ROUTES = {
 
 
 def _tier_of(p: Provider, upstream_model: Optional[str] = None) -> str:
+    if p.name == "salad":
+        # Rented SaladCloud serving, reachable only when config-selected
+        # (SZL_ROUTER_BACKEND=salad). Not sovereign: not our own metal. Cost is
+        # Salad hourly container billing, not per-token, so never $0-claimed.
+        return "salad-serving"
     if p.sovereign:
         return "sovereign"
     if (p.name, upstream_model) in QUALIFIED_PAID_ROUTES:
@@ -446,6 +469,230 @@ class RouterError(RuntimeError):
         super().__init__(message)
         self.attempts = attempts
         self.terminal_reason = terminal_reason
+
+
+# ---------------------------------------------------------------------------
+# Config-selected backend: laptop Ollama (default) or SaladCloud serving.
+#
+#   SZL_ROUTER_BACKEND              unset/""/"laptop" -> laptop Ollama routes,
+#                                   unchanged. "salad" -> Salad first, laptop
+#                                   Ollama routes after it as fallback.
+#                                   Any other value -> fail closed.
+#   SZL_SALAD_SERVING_BASE_URL      OpenAI-compatible root on the Salad
+#                                   Container Gateway (https://<domain>.salad.cloud[/v1]).
+#   SZL_SALAD_SERVING_API_KEY       sent upstream as `Salad-Api-Key`.
+#   SZL_SALAD_SERVING_MODEL         upstream model id the Salad endpoint serves.
+#
+# Values come only from the environment. Nothing here logs or returns them.
+# ---------------------------------------------------------------------------
+BACKEND_ENV = "SZL_ROUTER_BACKEND"
+SALAD_PROVIDER = "salad"
+SALAD_MODEL_ENV = "SZL_SALAD_SERVING_MODEL"
+BACKEND_LAPTOP = "laptop"
+BACKEND_SALAD = "salad"
+BACKEND_INVALID = "invalid"
+
+
+class BackendConfigError(RouterError):
+    """The selected backend cannot be used as configured. Fail closed: no
+    upstream (including the laptop fallback) is contacted."""
+
+
+def selected_backend() -> str:
+    raw = os.environ.get(BACKEND_ENV, "").strip().lower()
+    if raw in ("", BACKEND_LAPTOP):
+        return BACKEND_LAPTOP
+    if raw == BACKEND_SALAD:
+        return BACKEND_SALAD
+    return BACKEND_INVALID
+
+
+def _salad_url_problem(url: str) -> Optional[str]:
+    """Salad Container Gateway is HTTPS-only; refuse anything else, and refuse
+    credentials embedded in the URL (they would leak into logs/provenance).
+    Malformed URLs are configuration problems, never call-time failures:
+    urlsplit and the hostname/port properties can raise ValueError, which
+    must surface here instead of escaping as a transport error."""
+    if not url:
+        return "SZL_SALAD_SERVING_BASE_URL unset"
+    try:
+        parts = urllib.parse.urlsplit(url)
+        hostname = parts.hostname
+        port = parts.port
+    except ValueError:
+        return "SZL_SALAD_SERVING_BASE_URL has an invalid hostname or port"
+    if parts.scheme != "https" or not hostname:
+        return "SZL_SALAD_SERVING_BASE_URL must be an https:// URL"
+    if any(c.isspace() for c in hostname):
+        return "SZL_SALAD_SERVING_BASE_URL must have a valid hostname"
+    if port is not None and not 1 <= port <= 65535:
+        return "SZL_SALAD_SERVING_BASE_URL port must be between 1 and 65535"
+    if parts.username is not None or parts.password is not None:
+        return "SZL_SALAD_SERVING_BASE_URL must not embed credentials"
+    if parts.query or parts.fragment:
+        return "SZL_SALAD_SERVING_BASE_URL must not carry a query or fragment"
+    if parts.path not in ("", "/v1"):
+        return "SZL_SALAD_SERVING_BASE_URL must point at the /v1 API root"
+    return None
+
+
+def salad_backend_state() -> Dict[str, Any]:
+    """Configuration-only view of the Salad upstream. Reports env NAMES and
+    booleans, never values."""
+    p = PROVIDERS[SALAD_PROVIDER]
+    url = p.base_url()
+    url_problem = _salad_url_problem(url)
+    key_set = p.api_key() is not None
+    model = os.environ.get(SALAD_MODEL_ENV, "").strip()
+    missing = []
+    if url_problem:
+        missing.append(url_problem)
+    if not key_set:
+        missing.append(f"{p.key_env} unset")
+    if not model:
+        missing.append(f"{SALAD_MODEL_ENV} unset")
+    return {
+        "selected": selected_backend(),
+        "default_backend": BACKEND_LAPTOP,
+        "fallback_backend": BACKEND_LAPTOP,
+        "salad": {
+            "configured": not missing,
+            "url_env": p.base_url_env,
+            "key_env": p.key_env,
+            "model_env": SALAD_MODEL_ENV,
+            "url_set": bool(url),
+            "key_set": key_set,
+            "model_set": bool(model),
+            "upstream_auth_header": "Salad-Api-Key",
+            "problems": missing,
+        },
+    }
+
+
+def _salad_ready_or_raise(model: str) -> str:
+    state = salad_backend_state()
+    if state["selected"] == BACKEND_INVALID:
+        raise BackendConfigError(
+            f"{BACKEND_ENV} has an unknown value; allowed: unset, "
+            f"'{BACKEND_LAPTOP}', '{BACKEND_SALAD}'",
+            [Attempt(SALAD_PROVIDER, "", ok=False, error="backend selector invalid")],
+            terminal_reason="backend_config_invalid")
+    if not state["salad"]["configured"]:
+        raise BackendConfigError(
+            "salad backend selected but not configured: "
+            + "; ".join(state["salad"]["problems"]),
+            [Attempt(SALAD_PROVIDER, "", ok=False,
+                     error="salad backend selected but not configured")],
+            terminal_reason="backend_config_missing")
+    return os.environ.get(SALAD_MODEL_ENV, "").strip()
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def probe_salad_upstream(timeout: float = 5.0) -> Dict[str, Any]:
+    """Read-only health check of the Salad serving upstream: GET {base}/models.
+
+    Never generates tokens. Reports status only; never the URL, key, or body.
+    verdict: NOT_CONFIGURED | OK | MODEL_NOT_LISTED | HTTP_<code> | UNREACHABLE.
+    """
+    state = salad_backend_state()["salad"]
+    out: Dict[str, Any] = {
+        "backend": SALAD_PROVIDER,
+        "configured": state["configured"],
+        "selected": selected_backend(),
+        "check": "GET {SZL_SALAD_SERVING_BASE_URL}/models",
+        "verdict": "NOT_CONFIGURED",
+        "http_status": None,
+        "model_listed": None,
+        "latency_ms": None,
+    }
+    if not state["configured"]:
+        return out
+    p = PROVIDERS[SALAD_PROVIDER]
+    url = p.base_url() + "/models"
+    headers = _upstream_headers(p)
+    headers.pop("Content-Type", None)
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    t0 = time.time()
+    try:
+        # Never follow redirects: a redirect could carry Salad-Api-Key to
+        # another host.
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
+            status = resp.status
+            body = resp.read(1_000_000)
+    except urllib.error.HTTPError as e:
+        out["http_status"] = e.code
+        out["verdict"] = f"HTTP_{e.code}"
+        out["latency_ms"] = _latency_ms_safe(t0)
+        return out
+    except Exception as e:  # noqa: BLE001 - report class only, never the URL
+        out["verdict"] = "UNREACHABLE"
+        out["error_type"] = type(e).__name__
+        out["latency_ms"] = _latency_ms_safe(t0)
+        return out
+    out["http_status"] = status
+    out["latency_ms"] = _latency_ms_safe(t0)
+    want = os.environ.get(SALAD_MODEL_ENV, "").strip()
+    listed = None
+    try:
+        data = json.loads(body.decode("utf-8"))
+        rows = data.get("data") if isinstance(data, dict) else None
+        if isinstance(rows, list):
+            listed = any(isinstance(r, dict) and r.get("id") == want for r in rows)
+    except (ValueError, UnicodeDecodeError):
+        listed = None
+    out["model_listed"] = listed
+    if not (200 <= status < 300):
+        out["verdict"] = f"HTTP_{status}"
+    elif listed is False:
+        out["verdict"] = "MODEL_NOT_LISTED"
+    else:
+        out["verdict"] = "OK"
+    return out
+
+
+def _latency_ms_safe(t0: float) -> int:
+    return int((time.time() - t0) * 1000)
+
+
+def apply_backend_selection(model: str, routes: List[Route]) -> List[Route]:
+    """Return the ordered routes for `model` under the selected backend.
+
+    laptop (default): routes unchanged, except a direct salad:<model> override
+      is refused (Salad is config-selected only).
+    salad: [("salad", SZL_SALAD_SERVING_MODEL)] first, then only the laptop
+      Ollama route (box_gpu); grid/paid routes are never Salad fallbacks.
+      For a direct salad:<model> override the caller's upstream model is kept.
+      Missing/invalid Salad config raises BackendConfigError (fail closed)."""
+    backend = selected_backend()
+    direct_salad = bool(routes) and all(r[0] == SALAD_PROVIDER for r in routes)
+    if backend != BACKEND_SALAD:
+        if direct_salad:
+            raise BackendConfigError(
+                f"provider 'salad' is config-selected only: set {BACKEND_ENV}=salad",
+                [Attempt(SALAD_PROVIDER, routes[0][1], ok=False,
+                         error="salad not selected")],
+                terminal_reason="backend_not_selected")
+        if backend == BACKEND_INVALID:
+            raise BackendConfigError(
+                f"{BACKEND_ENV} has an unknown value; allowed: unset, "
+                f"'{BACKEND_LAPTOP}', '{BACKEND_SALAD}'",
+                [Attempt("router", model, ok=False, error="backend selector invalid")],
+                terminal_reason="backend_config_invalid")
+        return routes
+    salad_model = _salad_ready_or_raise(model)
+    if direct_salad:
+        return routes
+    # Only the laptop Ollama route (box_gpu) is an eligible Salad fallback:
+    # grid and paid routes are never contacted on the Salad path.
+    rest = [r for r in routes if r[0] != SALAD_PROVIDER and r[0] == "box_gpu"]
+    return [(SALAD_PROVIDER, salad_model)] + rest
 
 
 # ---------------------------------------------------------------------------
@@ -749,8 +996,13 @@ def _post_with_retry(poster, provider: Provider, payload: Dict[str, Any],
     if budget is None:
         if on_attempt is not None:
             raise ValueError("on_attempt requires a request budget")
+        # Salad serving is config-selected with a single transport attempt:
+        # a call-time failure falls back to the laptop immediately; the
+        # Salad route never gets same-provider retries.
+        max_attempts = (1 if provider is not None and provider.name == SALAD_PROVIDER
+                        else _RETRY_MAX_ATTEMPTS)
         last_exc: Exception
-        for attempt in range(_RETRY_MAX_ATTEMPTS):
+        for attempt in range(max_attempts):
             try:
                 return poster(provider, payload, timeout)
             except urllib.error.HTTPError as e:
@@ -759,7 +1011,7 @@ def _post_with_retry(poster, provider: Provider, payload: Dict[str, Any],
                     raise  # permanent (e.g. 400/401/404) — fail through now
             except (http.client.HTTPException, OSError) as e:
                 last_exc = e  # connection-level blip — retryable
-            if attempt + 1 >= _RETRY_MAX_ATTEMPTS:
+            if attempt + 1 >= max_attempts:
                 break
             delay = _retry_delay(attempt, last_exc)
             if delay is None:
@@ -925,7 +1177,12 @@ def _upstream_headers(provider: Provider) -> Dict[str, str]:
     }
     key = provider.api_key()
     if key:
-        headers["Authorization"] = "Bearer " + key
+        if provider.name == SALAD_PROVIDER:
+            # SaladCloud Container Gateway (auth enabled) reads the key from
+            # the Salad-Api-Key header, not Authorization: Bearer.
+            headers["Salad-Api-Key"] = key
+        else:
+            headers["Authorization"] = "Bearer " + key
     return headers
 
 
@@ -1340,6 +1597,7 @@ def chat(
         routing_block = _auto_routing_block(_score, _signals, _chosen)
         route_model = _chosen
     routes = resolve_routes(route_model)
+    routes = apply_backend_selection(model, routes)
     prov = Provenance(routing=routing_block)
     attempts: List[Attempt] = []
 
@@ -1696,7 +1954,20 @@ def embed(
     namespace = os.environ.get("SZL_EMBED_CACHE_NAMESPACE", "")
     caller_scope = os.environ.get("SZL_ROUTER_TOKEN", "").strip()
     routes = []
-    for provider_name, upstream_model in list(resolve_embed_routes(model)):
+    embed_routes = list(resolve_embed_routes(model))
+    # Salad is a chat-serving upstream only here. Embeddings never route to it,
+    # but an unknown backend selector, or salad selected without its config,
+    # fails closed for embeddings too so the posture is consistent.
+    if selected_backend() == BACKEND_INVALID or (
+            selected_backend() == BACKEND_SALAD
+            and not salad_backend_state()["salad"]["configured"]):
+        _salad_ready_or_raise(model)
+    if any(pn == SALAD_PROVIDER for pn, _ in embed_routes):
+        raise BackendConfigError(
+            "provider 'salad' serves chat only; embeddings stay on the laptop routes",
+            [Attempt(SALAD_PROVIDER, model, ok=False, error="salad not an embeddings route")],
+            terminal_reason="backend_not_selected")
+    for provider_name, upstream_model in embed_routes:
         configured = PROVIDERS.get(provider_name)
         provider = _ResolvedEmbeddingProvider.capture(configured) if configured else None
         routes.append((provider_name, upstream_model, provider))
@@ -1831,6 +2102,7 @@ def status() -> Dict[str, Any]:
         "logical_models": {k: v for k, v in MODEL_ROUTES.items()},
         "embed_models": {k: v for k, v in EMBED_ROUTES.items()},
         "default_model": DEFAULT_MODEL,
+        "backend": salad_backend_state(),
     }
 
 

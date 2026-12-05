@@ -204,6 +204,23 @@ def healthz() -> Dict[str, Any]:
     return {"ok": True, "service": "szl-router", "ts": int(time.time())}
 
 
+@app.get("/healthz/backends")
+def healthz_backends(request: Request, probe: int = 0) -> Dict[str, Any]:
+    """Backend selection + Salad upstream health (read-only).
+
+    Configuration view by default (no network). `?probe=1` additionally runs
+    GET {SZL_SALAD_SERVING_BASE_URL}/models against Salad and requires the
+    router token, so an anonymous caller cannot make the router call out.
+    Reports env names and booleans only; never URLs or keys."""
+    out = core.salad_backend_state()
+    if probe == 1:
+        _check_auth(request)
+        out["salad_probe"] = core.probe_salad_upstream()
+    else:
+        out["salad_probe"] = {"verdict": "NOT_PROBED"}
+    return out
+
+
 @app.get("/status")
 def status() -> Dict[str, Any]:
     snap = core.status()
