@@ -13,8 +13,10 @@ A replay result is NOT a correctness claim about the route and NOT a
 permission grant; replay means the recorded evidence is internally
 consistent and digest-reproducible, nothing more.
 
-Fail-closed: any FAIL exits 1; zero receipts processed exits 3;
-UNVERIFIABLE never counts as a pass and is always disclosed with counts.
+Fail-closed: any FAIL exits 1; a missing required provenance field is a
+FAIL, not an UNVERIFIABLE; zero receipts processed exits 3; malformed or
+unreadable input exits 2 (usage error). UNVERIFIABLE never counts as a
+pass and is always disclosed with counts.
 
 Usage:
   python scripts/router_replay.py --receipts receipts.jsonl
@@ -22,8 +24,10 @@ Usage:
   python scripts/router_replay.py --self-test
 
 Receipt input forms, auto-detected per line (or one JSON array per file):
-  * base64 x-szl-receipt header values (one per line)
-  * JSON envelope objects (one per line)
+  * base64 x-szl-receipt header values (one per line); the decoded value is
+    the envelope, whose receipt body may sit in a base64 `payload` field
+    (szl-receipt DSSE shape) or in a plain `body` object
+  * JSON envelope objects (one per line), same payload/body handling
   * bare receipt bodies (noted as ENVELOPE_ABSENT, never a silent pass)
 """
 from __future__ import annotations
@@ -82,7 +86,10 @@ def load_receipts(path: str) -> List[Dict[str, Any]]:
         arr = json.loads(stripped)
         if not isinstance(arr, list):
             raise ValueError('JSON array file must contain an array')
-        out.extend(x for x in arr if isinstance(x, dict))
+        for i, entry in enumerate(arr):
+            if not isinstance(entry, dict):
+                raise ValueError('receipt array entry %d is not an object' % i)
+            out.append(entry)
         return out
     for line in stripped.splitlines():
         line = line.strip()
@@ -125,16 +132,33 @@ def load_requests(path: str) -> List[Tuple[str, Any]]:
 def split_envelope(obj: Dict[str, Any]) -> Dict[str, Any]:
     'Normalize an input object into kind / body / envelope flags.' + ''
     info: Dict[str, Any] = {'envelope_absent': False, 'kind': None,
-                            'signed': None, 'signature_present': False}
+                            'signed': None, 'signature_present': False,
+                            'payload_error': None, 'body': None}
     body = obj.get('body') if isinstance(obj.get('body'), dict) else None
+    payload_kind: Optional[str] = None
+    payload = obj.get('payload') if 'payload' in obj else None
+    if body is None and isinstance(payload, str) and payload.strip():
+        # szl-receipt DSSE envelope shape: the receipt (kind + body) rides in a
+        # base64 `payload` field, not a plain `body` object.
+        try:
+            decoded = json.loads(base64.b64decode(payload, validate=True).decode('utf-8'))
+        except Exception as ex:
+            info['payload_error'] = 'undecodable base64 payload: ' + repr(ex)[:80]
+            decoded = None
+        if isinstance(decoded, dict):
+            payload_kind = decoded.get('kind') if isinstance(decoded.get('kind'), str) else None
+            inner = decoded.get('body') if isinstance(decoded.get('body'), dict) else None
+            body = inner if inner is not None else decoded
+    elif body is None and payload is not None:
+        info['payload_error'] = 'payload present but not a base64 string'
     if body is None:
         body = obj
         info['envelope_absent'] = True
-    info['kind'] = obj.get('kind') if isinstance(obj.get('kind'), str) else None
+    info['kind'] = payload_kind or (obj.get('kind') if isinstance(obj.get('kind'), str) else None)
     signed = obj.get('signed')
     if isinstance(signed, bool):
         info['signed'] = signed
-    for key in ('signature', 'sig'):
+    for key in ('signature', 'sig', 'signatures'):
         if obj.get(key):
             info['signature_present'] = True
     info['body'] = body
@@ -149,14 +173,16 @@ def check_body(body: Dict[str, Any]) -> List[Dict[str, str]]:
         if _single_line_str(val) or (field == 'sovereign' and isinstance(val, bool)):
             results.append(_result('field:' + field, 'PASS'))
         elif val is None:
-            results.append(_result('field:' + field, 'UNVERIFIABLE', 'absent'))
+            results.append(_result('field:' + field, 'FAIL',
+                                  'required provenance field absent (fail-closed)'))
         else:
             results.append(_result('field:' + field, 'FAIL', 'not a single-line nonempty string (sovereign may be boolean)'))
     energy = body.get('energy')
     if energy == 'UNAVAILABLE':
         results.append(_result('energy-doctrine', 'PASS', 'UNAVAILABLE as contracted'))
     elif energy is None:
-        results.append(_result('energy-doctrine', 'UNVERIFIABLE', 'absent'))
+        results.append(_result('energy-doctrine', 'FAIL',
+                              'energy absent: contract says the literal UNAVAILABLE, never a number and never omitted'))
     else:
         results.append(_result('energy-doctrine', 'FAIL', 'FABRICATED_ENERGY: contract says UNAVAILABLE, never a number'))
     digest = body.get('request_digest')
@@ -180,11 +206,13 @@ def check_body(body: Dict[str, Any]) -> List[Dict[str, str]]:
                 bad.append('attempt %d ok not boolean' % i)
             if not _single_line_str(at.get('provider')):
                 bad.append('attempt %d provider not single-line string' % i)
-            if not _single_line_str(at.get('model')):
-                bad.append('attempt %d model not single-line string' % i)
-            lat = at.get('latency_s')
+            # Contract field names match szl_router.core.Attempt.__dict__:
+            # upstream_model and latency_ms (serialized as-is by the router).
+            if not _single_line_str(at.get('upstream_model')):
+                bad.append('attempt %d upstream_model not single-line string' % i)
+            lat = at.get('latency_ms')
             if lat is not None and not _finite_number(lat):
-                bad.append('attempt %d latency_s not finite' % i)
+                bad.append('attempt %d latency_ms not finite' % i)
             ts = at.get('ts')
             if ts is not None:
                 if not _finite_number(ts):
@@ -241,7 +269,9 @@ def replay(receipts: List[Dict[str, Any]], requests: Optional[List[Tuple[str, An
         info['_index'] = i
         infos.append(info)
         checks: List[Dict[str, str]] = []
-        if info['envelope_absent']:
+        if info.get('payload_error'):
+            checks.append(_result('envelope', 'FAIL', str(info['payload_error'])))
+        elif info['envelope_absent']:
             checks.append(_result('envelope', 'UNVERIFIABLE', 'ENVELOPE_ABSENT: bare body supplied'))
         else:
             checks.append(_result('envelope', 'PASS', 'envelope object present'))
@@ -327,29 +357,63 @@ def self_test() -> int:
     ok = True
     good = _synthetic_body()
     rep = replay([{'kind': RECEIPT_KIND, 'body': good, 'signed': False}],
-                  [('szl-large', [{'role': 'user', 'content': 'hi'}])])
+                 [('szl-large', [{'role': 'user', 'content': 'hi'}])])
     ok = ok and rep['counts']['FAIL'] == 0 and rep['counts']['PASS'] > 0
     ok = ok and rep['counts']['UNVERIFIABLE'] >= 1  # signature UNVERIFIABLE honestly
+    # genuine contract attempt trail (szl_router.core.Attempt field names) must PASS
+    good_attempts = _synthetic_body(attempts=[{'provider': 'p', 'upstream_model': 'm',
+                                               'ok': True, 'latency_ms': 12}])
+    rep_contract = replay([{'kind': RECEIPT_KIND, 'body': good_attempts}], None)
+    ok = ok and rep_contract['counts']['FAIL'] == 0
+    # DSSE-style envelope: receipt body inside a base64 payload must be decoded
+    envelope = {'payload': base64.b64encode(json.dumps({'kind': RECEIPT_KIND, 'body': good})
+                                            .encode('utf-8')).decode('ascii'),
+                'signed': False}
+    rep_env = replay([envelope], None)
+    env_checks = rep_env['per_receipt'][0]['checks']
+    ok = ok and any(c2['check'] == 'envelope' and c2['verdict'] == 'PASS' for c2 in env_checks)
+    ok = ok and any(c2['check'] == 'kind' and c2['verdict'] == 'PASS' for c2 in env_checks)
+    # undecodable payload must FAIL closed, never silently pass
+    rep_badenv = replay([{'payload': '!!!not-base64!!!', 'signed': False}], None)
+    ok = ok and any(c2['check'] == 'envelope' and c2['verdict'] == 'FAIL'
+                    for c2 in rep_badenv['per_receipt'][0]['checks'])
+    # missing required provenance field must FAIL closed
+    stripped = dict(good)
+    stripped.pop('served_by')
+    rep_stripped = replay([{'kind': RECEIPT_KIND, 'body': stripped}], None)
+    ok = ok and any(c2['check'] == 'field:served_by' and c2['verdict'] == 'FAIL'
+                    for c2 in rep_stripped['per_receipt'][0]['checks'])
     bad_digest = _synthetic_body(digest='0' * 64)
     rep2 = replay([{'kind': RECEIPT_KIND, 'body': bad_digest}],
-                   [('szl-large', [{'role': 'user', 'content': 'hi'}])])
+                  [('szl-large', [{'role': 'user', 'content': 'hi'}])])
     ok = ok and rep2['counts']['FAIL'] >= 1  # digest-replay must FAIL
     fab_energy = _synthetic_body(energy=42)
     rep3 = replay([{'kind': RECEIPT_KIND, 'body': fab_energy}], None)
     ok = ok and any(c2['verdict'] == 'FAIL' and c2['check'] == 'energy-doctrine' for c2 in rep3['per_receipt'][0]['checks'])
-    bad_attempts = _synthetic_body(attempts=[{'provider': 'p', 'model': 'm', 'ok': True, 'ts': 2.0},
-                                                 {'provider': 'p', 'model': 'm', 'ok': True, 'ts': 1.0}])
+    bad_attempts = _synthetic_body(attempts=[{'provider': 'p', 'upstream_model': 'm', 'ok': True, 'ts': 2.0},
+                                             {'provider': 'p', 'upstream_model': 'm', 'ok': True, 'ts': 1.0}])
     rep4 = replay([{'kind': RECEIPT_KIND, 'body': bad_attempts}], None)
     ok = ok and any(c2['verdict'] == 'FAIL' and c2['check'] == 'attempts-shape' for c2 in rep4['per_receipt'][0]['checks'])
-    b64line = base64.b64encode(json.dumps({'kind': RECEIPT_KIND, 'body': good, 'signed': False})
-                                .encode('utf-8')).decode('ascii')
     import tempfile, os
+    b64line = base64.b64encode(json.dumps({'kind': RECEIPT_KIND, 'body': good, 'signed': False})
+                              .encode('utf-8')).decode('ascii')
     fd, path = tempfile.mkstemp(suffix='.jsonl')
     os.write(fd, (b64line + chr(10)).encode('ascii'))
     os.close(fd)
     loaded = load_receipts(path)
     os.unlink(path)
     ok = ok and len(loaded) == 1 and loaded[0]['kind'] == RECEIPT_KIND
+    # a JSON array with a non-object entry must be rejected, not silently dropped
+    arr = '[' + json.dumps({'kind': RECEIPT_KIND, 'body': good}) + ', 42]'
+    fd, arr_path = tempfile.mkstemp(suffix='.json')
+    os.write(fd, arr.encode('utf-8'))
+    os.close(fd)
+    try:
+        load_receipts(arr_path)
+        ok = False
+    except ValueError:
+        pass
+    os.unlink(arr_path)
     print('SELF_TEST ' + ('PASS' if ok else 'FAIL'))
     return 0 if ok else 1
 
@@ -367,11 +431,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.receipts:
         ap.print_usage()
         return 2
-    receipts = load_receipts(args.receipts)
-    requests = load_requests(args.requests) if args.requests else None
-    pubkey = None
-    if args.pubkey:
-        pubkey = open(args.pubkey, 'r', encoding='utf-8').read()
+    try:
+        receipts = load_receipts(args.receipts)
+        requests = load_requests(args.requests) if args.requests else None
+        pubkey = open(args.pubkey, 'r', encoding='utf-8').read() if args.pubkey else None
+    except (OSError, ValueError) as ex:
+        print('usage error: %s' % ex, file=sys.stderr)
+        return 2
     report = replay(receipts, requests, pubkey)
     _print_report(report)
     if args.out:
