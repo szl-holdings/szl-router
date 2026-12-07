@@ -157,6 +157,7 @@ built our own, leaner version that fits our doctrine:
 | `szl-fast`  | low-latency small   | box_gpu → groq → nvidia_nim → openai(gpt-5-mini)                                        |
 | `szl-coder` | coding              | box_gpu → nvidia_gpu → nvidia_nim → groq → openai(gpt-5.4)                           |
 | `szl-auto`  | smart routing       | scores the prompt, then dispatches to one of the three above      |
+| `szl-nemokimi` | Nemotron + Kimi Pro as one | nemotron_hf_router(Nemotron-3-Nano-30B-A3B-BF16) → moonshot(kimi-k3.1-pro, paid fallback) |
 
 You can also request `provider:upstream_model` directly. Unqualified cloud-grid
 and paid Moonshot overrides are rejected before transport, including when a
