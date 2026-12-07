@@ -282,6 +282,13 @@ MODEL_ROUTES: Dict[str, List[Route]] = {
         ("nemotron_hf_router", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
         ("nvidia_nim", "nvidia/nemotron-3-nano-30b-a3b"),
     ],
+    # Nemotron + Kimi Pro as ONE production route (owner-qualified 2026-12-07):
+    # Nemotron-3-Nano-30B-A3B-BF16 first (grid, metered), Kimi Pro as paid fallback
+    # under the existing strict pre-call USD reservation (owner-qualified 2026-11-19).
+    "szl-nemokimi": [
+        ("nemotron_hf_router", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
+        ("moonshot", "kimi-k3.1-pro"),
+    ],
     # general brain. Sovereign-first: our own GPU (llama3.1:8b on the laptop)
     # is preferred even though it is smaller than the 70B grid models — running
     # on our own metal is the point. Grid 70Bs are the fallback if the GPU is off.

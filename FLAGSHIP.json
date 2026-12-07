@@ -5,7 +5,7 @@
   "runtime_mirror": "SZLHOLDINGS/llm-router-live",
   "product_interface": "https://a-11-oy.com/code",
   "proof_surface": "https://a11oy.net",
-  "logical_models": ["szl-auto", "szl-fast", "szl-large", "szl-coder", "szl-nemotron"],
+  "logical_models": ["szl-auto", "szl-fast", "szl-large", "szl-coder", "szl-nemotron", "szl-nemokimi"],
   "sovereign_first": true,
   "routing_receipts": true,
   "provider_secrets_committed": false,
