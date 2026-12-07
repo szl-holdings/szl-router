@@ -34,10 +34,17 @@ def test_allow_flag_must_be_exactly_1(client, monkeypatch):
         assert r.status_code == 503, v
 
 
-def test_healthz_stays_open_without_token(client, monkeypatch):
+@pytest.mark.parametrize("path", ["/health", "/healthz"])
+def test_liveness_stays_open_without_token(client, monkeypatch, path):
     monkeypatch.delenv("SZL_ROUTER_TOKEN", raising=False)
     monkeypatch.delenv("SZL_ROUTER_ALLOW_NO_AUTH", raising=False)
-    assert client.get("/healthz").status_code == 200
+    response = client.get(path)
+    assert response.status_code == 200
+    body = response.json()
+    assert set(body) == {"ok", "service", "ts"}
+    assert body["ok"] is True
+    assert body["service"] == "szl-router"
+    assert type(body["ts"]) is int
 
 
 def test_token_set_requires_bearer(client, monkeypatch):
