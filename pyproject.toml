@@ -17,7 +17,7 @@ authors = [{ name = "SZL Holdings" }]
 # FastAPI is pinned to 0.141.1 because the later 0.165.x telemetry path calls the
 # installed OpenTelemetry logger with an incompatible signature in the supported CI stack.
 dependencies = [
-  "fastapi==0.141.1",
+  "fastapi==0.162.5",
   "uvicorn[standard]>=0.27",
   "httpx>=0.28",
   "pydantic>=2.9.0",
