@@ -10,7 +10,7 @@ Endpoints:
                                 added x_szl_provenance block.
     GET  /v1/models             lists our logical models (OpenAI shape).
     GET  /status                honest provider/route snapshot.
-    GET  /healthz               liveness.
+    GET  /health, /healthz      liveness (same read-only contract).
 
 Auth: callers must send Authorization: Bearer <SZL_ROUTER_TOKEN>. With no token
 configured the chat/embeddings/spend endpoints fail closed (503) unless the
@@ -199,6 +199,7 @@ def _is_known_embed_model(model: Any) -> bool:
     return bool(sep) and bool(up) and prov in core.PROVIDERS
 
 
+@app.get("/health")
 @app.get("/healthz")
 def healthz() -> Dict[str, Any]:
     return {"ok": True, "service": "szl-router", "ts": int(time.time())}
