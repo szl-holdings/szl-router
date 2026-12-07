@@ -233,6 +233,20 @@ PROVIDERS: Dict[str, Provider] = {
         energy_source="grid",
         note="Kimi paid cloud. kimi-k3.1-pro owner-qualified 2026-11-19 (strict pre-call USD reservation); other Kimi models stay blocked paid-grid.",
     ),
+    # --- Nemotron via HF Inference Router (owner-qualified 2026-12-07) -------
+    "nemotron_hf_router": Provider(
+        name="nemotron_hf_router",
+        base_url_env="HF_ROUTER_BASE_URL",
+        base_url_default="https://router.huggingface.co/v1",
+        key_env="HF_ROUTER_TOKEN",
+        sovereign=False,
+        energy_source="grid",
+        note="NVIDIA Nemotron-3-Nano-30B-A3B-BF16 via the HF Inference Router "
+             "(metered; rail-tested 2026-12-07 nonce SZL-OPS24-NEMO-TEST-5e31, "
+             "HTTP 200 1.69s ~$0.00003/short call). Owner-qualified for PRODUCTION "
+             "routing 2026-12-07. NOT sovereign; grid tier; skipped at call time "
+             "when HF_ROUTER_TOKEN is unset, never faked.",
+    ),
     # --- config-selected SaladCloud serving upstream (org alloyscape) ---------
     # Inert unless the operator selects it with SZL_ROUTER_BACKEND=salad. It is
     # never added to the default logical routes, and a direct salad:<model>
@@ -262,6 +276,12 @@ PROVIDERS: Dict[str, Provider] = {
 Route = Tuple[str, str]
 
 MODEL_ROUTES: Dict[str, List[Route]] = {
+    # Nemotron production logical model (owner-qualified 2026-12-07): NVIDIA
+    # Nemotron-3-Nano-30B-A3B-BF16 through the HF router, NIM as grid fallback.
+    "szl-nemotron": [
+        ("nemotron_hf_router", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
+        ("nvidia_nim", "nvidia/nemotron-3-nano-30b-a3b"),
+    ],
     # general brain. Sovereign-first: our own GPU (llama3.1:8b on the laptop)
     # is preferred even though it is smaller than the 70B grid models — running
     # on our own metal is the point. Grid 70Bs are the fallback if the GPU is off.
@@ -280,6 +300,7 @@ MODEL_ROUTES: Dict[str, List[Route]] = {
         # Further grid candidates, then the still-blocked paid candidate.
         ("groq", "llama-3.3-70b-versatile"),
         ("nvidia_nim", "meta/llama-3.3-70b-instruct"),
+        ("nemotron_hf_router", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
         # Moonshot's K2 series closed to new users on 2026-10-31 with
         # retirement planned by end of 2026-12 (BenchLM 2026-11-18). The row
         # stays a BLOCKED paid-grid candidate: key presence never qualifies a
