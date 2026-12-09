@@ -1,0 +1,68 @@
+{
+  "schema": "szl.wiring.v1",
+  "repository": "szl-holdings/szl-router",
+  "classification": "PARTIAL",
+  "target": "WIRED",
+  "layers": {
+    "python_backend": {
+      "present": true,
+      "addition": "szl_router/health.py"
+    },
+    "frontend_adapter": {
+      "present": false,
+      "reason": "router control service; no UI contract"
+    },
+    "evidence_boundary": {
+      "present": true,
+      "existing": [
+        "frontier/",
+        "test_signed_receipt.py"
+      ]
+    },
+    "ci_operations": {
+      "present": true,
+      "existing": [
+        ".github/workflows/",
+        "tests/"
+      ]
+    }
+  },
+  "quartet": {
+    "python": true,
+    "frontend": false,
+    "lean": false,
+    "rust": false,
+    "coq": false,
+    "rationale": "Router contract is Python/evidence-first; native proof is not introduced without a need."
+  },
+  "hf_alignment": {
+    "mapping_status": "EXPLICIT_MAPPING_REQUIRED",
+    "candidate_assets": [
+      "SZLHOLDINGS/llm-router-live"
+    ],
+    "immutable_revision_required": true
+  },
+  "leader_study": [
+    {
+      "name": "Model Context Protocol",
+      "source": "https://github.com/modelcontextprotocol/modelcontextprotocol",
+      "adoption": "Capability-scoped tool/resource routing."
+    },
+    {
+      "name": "vLLM",
+      "source": "https://github.com/vllm-project/vllm",
+      "adoption": "Study serving boundaries; no runtime replacement in this slice."
+    },
+    {
+      "name": "OpenTelemetry",
+      "source": "https://opentelemetry.io/docs/",
+      "adoption": "Trace route decisions with receipt-safe metadata."
+    }
+  ],
+  "acceptance": [
+    "compile health module",
+    "direct health smoke",
+    "git diff --check"
+  ],
+  "rollback": "Delete added health and manifest files from branch."
+}
