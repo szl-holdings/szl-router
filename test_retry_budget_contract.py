@@ -16,12 +16,14 @@ from dataclasses import replace
 from pathlib import Path
 
 # Repo layout: this test sits at the repo root next to the szl_router/ package,
-# mirroring test_retry_backoff.py's path convention.  The insert is a no-op
-# when the module sits beside the test in a staging or CI sandbox.
-sys.path.insert(
-    0,
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), "szl_router"),
+# mirroring test_retry_backoff.py's path convention.  The insert only happens
+# when that package directory exists; in a staging sandbox the flat module
+# beside this test is imported directly.
+_package_dir = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "szl_router"
 )
+if os.path.isdir(_package_dir):
+    sys.path.insert(0, _package_dir)
 
 import retry_budget as rb  # noqa: E402
 
@@ -392,7 +394,10 @@ def test_stop_at_max_attempts_with_budget_remaining():
 
 
 def test_source_honesty_no_time_or_global_random_import():
-    source_path = Path(__file__).resolve().with_name("retry_budget.py")
+    # Audit the exact module object that was imported, whatever the layout:
+    # repo root (module in szl_router/) or a flat staging sandbox.
+    source_path = Path(rb.__file__).resolve()
+    check(source_path.name == "retry_budget.py", "unexpected module filename")
     source = source_path.read_text(encoding="utf-8")
     check("import time" not in source, "retry_budget.py imports wall-clock time")
     check("import random" not in source, "retry_budget.py imports global random module")
