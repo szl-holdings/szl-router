@@ -183,6 +183,50 @@ class TestFailClosed(unittest.TestCase):
 
 
 class TestExactMath(unittest.TestCase):
+    def test_tiny_positive_mass_contributes_to_kl(self):
+        q = 1e-10
+        out = evaluate_route_proposal(proposal([1.0, 0.0], [q, 1.0 - q]))
+        # For this two-route exponential tilt, KL = E_p[u] - log Z.
+        expected = q * math.e / (1 + q * math.expm1(1)) - math.log1p(q * math.expm1(1))
+        self.assertAlmostEqual(out["kl_proposed_vs_reference"], expected, delta=1e-23)
+
+    def test_nearly_equal_weights_preserve_small_positive_divergence(self):
+        out = evaluate_route_proposal(proposal([1e-9, 0.0]))
+        # For a uniform binary reference the quadratic coefficient is 1/8.
+        self.assertAlmostEqual(out["kl_proposed_vs_reference"], 1.25e-19, delta=1e-25)
+
+    def test_reference_roundoff_does_not_produce_negative_kl(self):
+        out = evaluate_route_proposal(proposal([0, 0], [0.5, 0.5000000001]))
+        self.assertEqual(out["kl_proposed_vs_reference"], 0.0)
+        self.assertEqual(out["mass_before"], 1.0000000001)
+
+    def test_skips_unsupported_route_before_exponentiation(self):
+        out = evaluate_route_proposal(proposal([0, 1000], [1, 0]))
+        self.assertEqual(out["proposed_weights"][1]["proposed_weight"], 0.0)
+        self.assertEqual(out["normalization_factor"], 1.0)
+
+    def test_small_prior_offsets_large_utility(self):
+        prior = 1e-320
+        out = evaluate_route_proposal(proposal([735, 0], [prior, 1.0]))
+        ratio = prior * math.exp(370) * math.exp(365)
+        self.assertAlmostEqual(out["normalization_factor"], 1 + ratio, places=12)
+        self.assertAlmostEqual(out["proposed_weights"][0]["proposed_weight"],
+                               ratio / (1 + ratio), places=12)
+        self.assertTrue(math.isfinite(out["kl_proposed_vs_reference"]))
+        self.assertAlmostEqual(out["kl_proposed_vs_reference"],
+                               735 * ratio / (1 + ratio) - math.log1p(ratio), places=10)
+
+    def test_unrepresentable_factor_or_support_holds(self):
+        for utilities in ([1000, 1000], [-1000, -999], [0, -1000]):
+            with self.subTest(utilities=utilities), self.assertRaises(RouteGeometryHold):
+                evaluate_route_proposal(proposal(utilities))
+
+    def test_oversized_integers_hold(self):
+        huge = 10 ** 400
+        for row in (proposal([huge]), proposal([0], [huge]), proposal([0], eta=huge)):
+            with self.assertRaises(RouteGeometryHold):
+                evaluate_route_proposal(row)
+
     def test_eg_step_matches_closed_form(self):
         utils = [1.0, 0.0]
         ref = [0.5, 0.5]
