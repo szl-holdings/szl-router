@@ -13,6 +13,23 @@ PROVENANCE (honest, fail-closed):
   resolving an in-flight half-open probe, so a probe success could be
   vetoed by stale window failures and the probe budget was clobbered.
   See the lap180w fix note in CircuitBreaker.record().
+- lap180w round 2 (kimi audit SZL-LAP180W-KIMI-AUDIT-6T4KQ2, verdict
+  RED, adjudicated against source): five accepted findings fixed
+  here: (1) the deadline gate ignored elapsed time (now unused,
+  state.started cancelled out) and now denies a retry whose next
+  attempt would cross the deadline; (2) attempt_index is validated
+  first with a machine reason (no TypeError, no negative flow, an
+  upper bound prevents an unbounded 2**k computation); (3) digest and
+  head fields must be real 64-char lowercase sha256 hex (length-only
+  checks let non-hex through); (4) finalize() now validates its
+  inputs and recomputes the chain, so its output always verifies
+  offline; (5) record() resolves probe accounting atomically (an
+  unmatched probe outcome raises before any mutation). Adjudicated
+  design notes, intentionally NOT changed: attempts_used is
+  orchestrator-owned mutable state; OPEN->HALF_OPEN has no cooldown
+  by design; the FIRST probe outcome resolves the breaker and resets
+  the probe budget even when circuit_half_open_probes > 1 (disclosed
+  limitation: outstanding probes are discarded).
 - NOT performed (disclosed, not faked): kimi audit, nemotron witness,
   on-device run. Tests ran in an offline sandbox only; no integration
   with the rest of szl_router yet.
@@ -79,6 +96,16 @@ def canonical_json(obj: Any) -> str:
 
 def _sha(data: str) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+_HEX64 = frozenset("0123456789abcdef")
+
+
+def _require_hex64(value: Any, name: str) -> str:
+    """Fail-closed sha256 hex digest check: exactly 64 lowercase hex chars."""
+    if not isinstance(value, str) or len(value) != 64 or any(c not in _HEX64 for c in value):
+        raise ValueError(f"{name} must be a 64-char lowercase sha256 hex string, got {value!r}")
+    return value
 
 
 def _positive(value: Any, name: str, allow_zero: bool = False) -> float:
@@ -212,6 +239,16 @@ def should_retry(
     _positive(now, "now", allow_zero=True)
     if not isinstance(error_class, str) or not error_class:
         return (False, "FAIL_CLOSED_MALFORMED_ERROR_CLASS")
+    # lap180w round-2 fix: reject malformed attempt_index with a machine
+    # reason BEFORE any arithmetic; the <= 1024 ceiling also bounds the
+    # 2**k computation in delay_for (a huge k would compute a giant int).
+    if (
+        isinstance(attempt_index, bool)
+        or not isinstance(attempt_index, int)
+        or attempt_index < 0
+        or attempt_index > 1024
+    ):
+        return (False, "FAIL_CLOSED_MALFORMED_ATTEMPT_INDEX")
     if policy.idempotency != "idempotent":
         return (False, "RECONCILIATION_REQUIRED_BEFORE_RETRY")
     if attempt_index + 1 >= policy.max_attempts:
@@ -225,7 +262,13 @@ def should_retry(
     if state.circuit not in ("CLOSED", "HALF_OPEN"):
         return (False, f"FAIL_CLOSED_UNKNOWN_CIRCUIT_STATE_{state.circuit!r}")
     d = delay_for(policy, attempt_index, state.request_id)
-    if state.started + d > state.started + policy.deadline_s:
+    # lap180w round-2 fix: the old gate (state.started + d >
+    # state.started + deadline_s) cancelled state.started, so it only
+    # compared d against the full deadline and ignored elapsed time.
+    # The deadline is a wall-clock budget for the whole loop: deny a
+    # retry whose next attempt (completing around now + d) would
+    # cross the deadline started at state.started.
+    if now + d > state.started + policy.deadline_s:
         return (False, "DEADLINE")
     return (True, "RETRY_PERMITTED")
 
@@ -258,6 +301,12 @@ class CircuitBreaker:
             raise ValueError("outcome must be bool")
         _positive(now, "now", allow_zero=True)
         self._prune(now)
+        if self._state == "HALF_OPEN":
+            # lap180w round-2 fix: guard the probe budget BEFORE any
+            # mutation, so an unmatched probe outcome leaves the breaker
+            # and window untouched (atomic fail-closed rejection).
+            if self._probes_in_flight <= 0:
+                raise ValueError("probe outcome recorded with no probe in flight")
         self._outcomes.append((now, outcome))
         if self._state == "HALF_OPEN":
             # This outcome resolves an in-flight probe. Resolve the probe
@@ -266,9 +315,11 @@ class CircuitBreaker:
             # (lap180w fix: the original draft ran _maybe_recompute first,
             # which could flip HALF_OPEN -> OPEN and zero the probe budget
             # before the probe-success close branch could fire.)
+            # Disclosed limitation: the FIRST probe outcome resolves the
+            # breaker and resets the probe budget; when
+            # circuit_half_open_probes > 1, outstanding probes are
+            # discarded.
             self._probes_in_flight -= 1
-            if self._probes_in_flight < 0:
-                raise ValueError("probe accounting underflow")
             if outcome:
                 # Probe success closes the breaker with a fresh window;
                 # keeping stale failures would reopen it on the next record.
@@ -313,15 +364,13 @@ def new_chain(request_id: str, pdigest: str) -> str:
     """Genesis head: sha256 over the canonical binding record."""
     if not isinstance(request_id, str) or not request_id:
         raise ValueError("request_id must be a non-empty string")
-    if not isinstance(pdigest, str) or len(pdigest) != 64:
-        raise ValueError("policy_digest must be a sha256 hex string")
+    _require_hex64(pdigest, "policy_digest")
     return _sha(canonical_json({"request_id": request_id, "policy_digest": pdigest, "seq": 0}))
 
 
 def extend_chain(head: str, record: Dict[str, Any]) -> str:
     """Extend the chain by one attempt record; returns the new head."""
-    if not isinstance(head, str) or len(head) != 64:
-        raise ValueError("head must be a sha256 hex string")
+    _require_hex64(head, "head")
     if not isinstance(record, dict):
         raise ValueError("record must be a dict")
     return _sha(head + canonical_json(record))
@@ -335,11 +384,34 @@ def finalize(
     verdict: str,
     idempotency: str = "idempotent",
 ) -> Dict[str, Any]:
-    """Build the final receipt. automatic_retry_safe only on clean success."""
+    """Build the final receipt. automatic_retry_safe only on clean success.
+
+    lap180w round-2 fix: inputs are validated and the chain is recomputed
+    here, so a receipt returned by finalize() ALWAYS verifies offline via
+    verify_chain(). A mismatched chain_head or malformed digest raises
+    ValueError instead of producing an unverifiable receipt.
+    """
     if verdict not in VERDICTS:
         raise ValueError(f"unknown verdict {verdict!r}")
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("request_id must be a non-empty string")
+    _require_hex64(pdigest, "policy_digest")
+    _require_hex64(chain_head, "chain_head")
     if not isinstance(attempts, list):
         raise ValueError("attempts must be a list")
+    for i, rec in enumerate(attempts):
+        if not isinstance(rec, dict):
+            raise ValueError(f"attempts[{i}] must be a dict")
+        if rec.get("seq") != i + 1:
+            raise ValueError(f"attempts[{i}] seq must be {i + 1}, got {rec.get('seq')!r}")
+    h = new_chain(request_id, pdigest)
+    for rec in attempts:
+        bound = dict(rec)
+        bound["request_id"] = request_id
+        bound["policy_digest"] = pdigest
+        h = extend_chain(h, bound)
+    if h != chain_head:
+        raise ValueError("chain_head does not match the recomputed attempt chain")
     automatic_retry_safe = verdict == "RETRY_SUCCEEDED" and idempotency == "idempotent"
     return {
         "request_id": request_id,
@@ -363,11 +435,12 @@ def verify_chain(receipt: Dict[str, Any]) -> bool:
         head = receipt.get("chain_head")
         if not isinstance(rid, str) or not rid:
             return False
-        if not isinstance(pdigest, str) or len(pdigest) != 64:
+        try:
+            _require_hex64(pdigest, "policy_digest")
+            _require_hex64(head, "chain_head")
+        except ValueError:
             return False
         if not isinstance(attempts, list):
-            return False
-        if not isinstance(head, str) or len(head) != 64:
             return False
         h = new_chain(rid, pdigest)
         expected_seq = 1

@@ -541,3 +541,96 @@ class TestEndToEndRetryLoop(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLap180wRound2Fixes(unittest.TestCase):
+    """Regression tests for the lap180w kimi-audit (round 2) fixes.
+
+    kimi-k3.1-pro audit nonce SZL-LAP180W-KIMI-AUDIT-6T4KQ2 returned RED
+    with 9 findings; 5 were adjudicated real and fixed, the rest were
+    design notes (disclosed in the module docstring). These tests pin
+    each accepted fix.
+    """
+
+    def test_deadline_gate_uses_elapsed_time(self):
+        # started=0, deadline=100, next delay d=8 (jitter none). At
+        # now=95 the old buggy gate (d > deadline) permitted the retry
+        # because it cancelled state.started and ignored `now`.
+        p = RetryPolicy(base_delay_s=8.0, max_delay_s=8.0, max_attempts=5,
+                        deadline_s=100.0, budget_attempts=5, jitter_mode="none")
+        ok, verdict = should_retry(p, make_state(started=0.0), 0, "timeout", now=95.0)
+        self.assertFalse(ok)
+        self.assertEqual(verdict, "DEADLINE")
+        # early in the window the same delay is permitted
+        ok2, verdict2 = should_retry(p, make_state(started=0.0), 0, "timeout", now=1.0)
+        self.assertTrue(ok2)
+        self.assertEqual(verdict2, "RETRY_PERMITTED")
+
+    def test_deadline_gate_denies_at_window_edge(self):
+        p = RetryPolicy(base_delay_s=8.0, max_delay_s=8.0, max_attempts=5,
+                        deadline_s=100.0, budget_attempts=5, jitter_mode="none")
+        ok, verdict = should_retry(p, make_state(started=0.0), 0, "timeout", now=99.5)
+        self.assertFalse(ok)
+        self.assertEqual(verdict, "DEADLINE")
+
+    def test_malformed_attempt_index_machine_reason(self):
+        # old code raised TypeError on "1" + 1 and let negatives flow
+        for bad in ("1", None, 1.5, True, -1, 2000):
+            ok, verdict = should_retry(POLICY, make_state(), bad, "timeout", now=1.0)
+            self.assertFalse(ok, repr(bad))
+            self.assertEqual(verdict, "FAIL_CLOSED_MALFORMED_ATTEMPT_INDEX", repr(bad))
+
+    def test_nonhex_digest_rejected_everywhere(self):
+        d = policy_digest(POLICY)
+        fake64 = "z" * 64
+        with self.assertRaises(ValueError):
+            new_chain("r1", fake64)
+        with self.assertRaises(ValueError):
+            extend_chain(fake64, {"seq": 1})
+        with self.assertRaises(ValueError):
+            new_chain("r1", d.upper())  # canonical lowercase hex only
+        head = new_chain("r1", d)
+        self.assertFalse(verify_chain({
+            "request_id": "r1", "policy_digest": fake64,
+            "attempts": [], "chain_head": head, "verdict": "EXHAUSTED"}))
+        self.assertFalse(verify_chain({
+            "request_id": "r1", "policy_digest": d,
+            "attempts": [], "chain_head": fake64, "verdict": "EXHAUSTED"}))
+
+    def test_finalize_output_always_verifies(self):
+        pdigest = policy_digest(POLICY)
+        head = new_chain("req-f", pdigest)
+        attempts = []
+        h = head
+        for i in (1, 2):
+            rec = {"seq": i, "attempt_index": i - 1, "error_class": "timeout",
+                   "delay_s": float(i)}
+            bound = dict(rec)
+            bound["request_id"] = "req-f"
+            bound["policy_digest"] = pdigest
+            h = extend_chain(h, bound)
+            attempts.append(rec)
+        r = finalize("req-f", pdigest, attempts, h, "EXHAUSTED")
+        self.assertTrue(verify_chain(r))
+        # mismatched chain_head is now rejected at finalize time
+        with self.assertRaises(ValueError):
+            finalize("req-f", pdigest, attempts, head, "EXHAUSTED")
+        # non-hex inputs rejected
+        with self.assertRaises(ValueError):
+            finalize("req-f", "z" * 64, attempts, h, "EXHAUSTED")
+        # seq holes rejected
+        bad_attempts = [dict(attempts[0]), dict(attempts[1])]
+        bad_attempts[1]["seq"] = 7
+        with self.assertRaises(ValueError):
+            finalize("req-f", pdigest, bad_attempts, h, "EXHAUSTED")
+
+    def test_probe_outcome_without_probe_is_atomic(self):
+        cb = CircuitBreaker(POLICY)
+        cb._state = "HALF_OPEN"  # white-box: force half-open, no probe
+        cb._probes_in_flight = 0
+        before = len(cb._outcomes)
+        with self.assertRaises(ValueError):
+            cb.record(True, now=1.0)
+        self.assertEqual(len(cb._outcomes), before)  # no partial mutation
+        self.assertEqual(cb._probes_in_flight, 0)
+        self.assertEqual(cb.state(), "HALF_OPEN")
