@@ -30,6 +30,18 @@ PROVENANCE (honest, fail-closed):
   by design; the FIRST probe outcome resolves the breaker and resets
   the probe budget even when circuit_half_open_probes > 1 (disclosed
   limitation: outstanding probes are discarded).
+- lap180v kimi audit (nonce SZL-LAP180V-AUDIT-B31M7X, adjudicated)
+  must-fixes landed here: (a) the budget deny gate attempts_used >=
+  budget_attempts is documented (attempts_used counts every attempt
+  already made, including the failure that triggered this decision);
+  (b) probe TOCTOU closed: authorize_attempt() runs should_retry's
+  read gates and then atomically reserves a half-open probe slot via
+  CircuitBreaker.try_acquire_probe(); callers must pair every
+  permitted authorization with exactly one breaker.record();
+  (c) receipts carry the idempotency binding and verify_chain()
+  enforces the exact canonical receipt field set plus
+  automatic_retry_safe == (RETRY_SUCCEEDED and idempotent).
+  Advisory accepted: chain-head comparison uses hmac.compare_digest.
 - NOT performed (disclosed, not faked): kimi audit, nemotron witness,
   on-device run. Tests ran in an offline sandbox only; no integration
   with the rest of szl_router yet.
@@ -53,6 +65,7 @@ fully deterministic for a given (request_id, policy) pair.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import math
 import random
@@ -67,6 +80,7 @@ __all__ = [
     "policy_digest",
     "delay_for",
     "should_retry",
+    "authorize_attempt",
     "new_chain",
     "extend_chain",
     "finalize",
@@ -87,6 +101,13 @@ VERDICTS = (
 JITTER_MODES = ("full", "equal", "none")
 IDEMPOTENCY_MODES = ("idempotent", "non_idempotent")
 CIRCUIT_STATES = ("CLOSED", "OPEN", "HALF_OPEN")
+
+# Canonical receipt field set (lap180v fix c): verify_chain rejects
+# any receipt carrying extra or missing fields.
+RECEIPT_FIELDS = frozenset({
+    "request_id", "policy_digest", "attempts", "chain_head",
+    "verdict", "idempotency", "automatic_retry_safe",
+})
 
 
 def canonical_json(obj: Any) -> str:
@@ -235,7 +256,14 @@ def should_retry(
     error_class: str,
     now: float,
 ) -> Tuple[bool, str]:
-    """Retry decision, fail-closed. Every gate must hold exactly."""
+    """Retry decision, fail-closed. Every gate must hold exactly.
+
+    Budget convention (lap180v fix a): attempts_used counts every
+    attempt already made, including the failure that triggered this
+    decision, so the deny gate attempts_used >= budget_attempts fires
+    exactly when the budget is exhausted: with budget_attempts=5,
+    attempts_used=5 denies the sixth attempt.
+    """
     _positive(now, "now", allow_zero=True)
     if not isinstance(error_class, str) or not error_class:
         return (False, "FAIL_CLOSED_MALFORMED_ERROR_CLASS")
@@ -270,6 +298,38 @@ def should_retry(
     # cross the deadline started at state.started.
     if now + d > state.started + policy.deadline_s:
         return (False, "DEADLINE")
+    return (True, "RETRY_PERMITTED")
+
+
+def authorize_attempt(
+    policy: RetryPolicy,
+    state: RetryState,
+    breaker: "CircuitBreaker",
+    attempt_index: int,
+    error_class: str,
+    now: float,
+) -> Tuple[bool, str]:
+    """Read gates + atomic half-open probe reservation (lap180v fix b).
+
+    should_retry() only READS state.circuit, so two callers could both
+    observe a probe-admissible state and both launch a probe, exceeding
+    circuit_half_open_probes (TOCTOU). authorize_attempt() runs the
+    same read gates, then reserves a probe slot atomically via
+    CircuitBreaker.try_acquire_probe() whenever the breaker is not
+    CLOSED (an OPEN breaker transitions to HALF_OPEN on the first
+    reservation). Callers MUST pair every (True, ...) result with
+    exactly one breaker.record() for that attempt outcome; an
+    authorized probe that is never recorded leaks its slot until the
+    breaker state resolves (disclosed limitation). The breaker is the
+    source of truth for the probe budget; state.circuit remains the
+    read-gate view.
+    """
+    ok, reason = should_retry(policy, state, attempt_index, error_class, now)
+    if not ok:
+        return (False, reason)
+    if breaker.state() != "CLOSED":
+        if not breaker.try_acquire_probe():
+            return (False, "CIRCUIT_PROBE_BUDGET_EXHAUSTED")
     return (True, "RETRY_PERMITTED")
 
 
@@ -347,8 +407,14 @@ class CircuitBreaker:
     def state(self) -> str:
         return self._state
 
-    def enter_probe(self) -> bool:
-        """Admit a half-open probe if budget allows; False if refused."""
+    def try_acquire_probe(self) -> bool:
+        """Atomically admit a half-open probe if budget allows.
+
+        lap180v fix (b): the admission check and the probe-budget
+        increment happen in one call, so concurrent callers cannot
+        both pass a read-only HALF_OPEN check and exceed the probe
+        budget. authorize_attempt() is the intended caller.
+        """
         if self._state == "CLOSED":
             return True
         if self._state == "OPEN":
@@ -358,6 +424,10 @@ class CircuitBreaker:
             return False
         self._probes_in_flight += 1
         return True
+
+    def enter_probe(self) -> bool:
+        """Backward-compatible alias for try_acquire_probe()."""
+        return self.try_acquire_probe()
 
 
 def new_chain(request_id: str, pdigest: str) -> str:
@@ -393,6 +463,8 @@ def finalize(
     """
     if verdict not in VERDICTS:
         raise ValueError(f"unknown verdict {verdict!r}")
+    if idempotency not in IDEMPOTENCY_MODES:
+        raise ValueError(f"idempotency must be one of {IDEMPOTENCY_MODES}, got {idempotency!r}")
     if not isinstance(request_id, str) or not request_id:
         raise ValueError("request_id must be a non-empty string")
     _require_hex64(pdigest, "policy_digest")
@@ -419,20 +491,38 @@ def finalize(
         "attempts": attempts,
         "chain_head": chain_head,
         "verdict": verdict,
+        "idempotency": idempotency,
         "automatic_retry_safe": automatic_retry_safe,
     }
 
 
 def verify_chain(receipt: Dict[str, Any]) -> bool:
     """Offline verification: recompute every link, detect tamper,
-    reordering, truncation, and policy-digest mismatch. Fail-closed."""
+    reordering, truncation, and policy-digest mismatch. Fail-closed.
+
+    lap180v fixes (c) + advisory: the receipt must carry EXACTLY the
+    canonical field set RECEIPT_FIELDS; automatic_retry_safe must equal
+    (verdict == RETRY_SUCCEEDED and idempotency == "idempotent"); the
+    chain-head comparison uses hmac.compare_digest.
+    """
     try:
         if not isinstance(receipt, dict):
             return False
-        rid = receipt.get("request_id")
+        if set(receipt.keys()) != RECEIPT_FIELDS:
+            return False
+        rid = receipt["request_id"]
         pdigest = receipt.get("policy_digest")
         attempts = receipt.get("attempts")
-        head = receipt.get("chain_head")
+        head = receipt["chain_head"]
+        verdict = receipt["verdict"]
+        idempotency = receipt["idempotency"]
+        if verdict not in VERDICTS:
+            return False
+        if idempotency not in IDEMPOTENCY_MODES:
+            return False
+        expected_safe = verdict == "RETRY_SUCCEEDED" and idempotency == "idempotent"
+        if receipt["automatic_retry_safe"] is not expected_safe:
+            return False
         if not isinstance(rid, str) or not rid:
             return False
         try:
@@ -454,6 +544,6 @@ def verify_chain(receipt: Dict[str, Any]) -> bool:
             bound["policy_digest"] = pdigest
             h = extend_chain(h, bound)
             expected_seq += 1
-        return h == head
+        return hmac.compare_digest(h, head)
     except (ValueError, TypeError):
         return False

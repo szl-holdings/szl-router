@@ -24,6 +24,7 @@ from router_control.retry import (  # noqa: E402
     CircuitBreaker,
     RetryPolicy,
     RetryState,
+    authorize_attempt,
     canonical_json,
     delay_for,
     extend_chain,
@@ -634,3 +635,100 @@ class TestLap180wRound2Fixes(unittest.TestCase):
         self.assertEqual(len(cb._outcomes), before)  # no partial mutation
         self.assertEqual(cb._probes_in_flight, 0)
         self.assertEqual(cb.state(), "HALF_OPEN")
+
+
+
+
+class TestLap180vAuditFixes(unittest.TestCase):
+    """Regression tests for the lap180v kimi-audit must-fixes:
+    (b) probe TOCTOU closed by authorize_attempt, (c) idempotency
+    binding + exact receipt field set in verify_chain, (a) budget
+    convention pinned behaviorally, plus the compare_digest advisory.
+    """
+
+    def test_authorize_attempt_reserves_probe_atomically(self):
+        p = RetryPolicy(base_delay_s=1.0, max_delay_s=2.0, max_attempts=5,
+                        deadline_s=100.0, budget_attempts=5, jitter_mode="none",
+                        circuit_window=100, circuit_min_requests=5,
+                        circuit_half_open_probes=1)
+        cb = CircuitBreaker(p)
+        for i in range(5):
+            cb.record(False, now=float(i))
+        self.assertEqual(cb.state(), "OPEN")
+        state = make_state(request_id="req-probe", circuit="HALF_OPEN")
+        ok1, r1 = authorize_attempt(p, state, cb, 0, "timeout", now=1.0)
+        self.assertTrue(ok1)
+        self.assertEqual(r1, "RETRY_PERMITTED")
+        self.assertEqual(cb.state(), "HALF_OPEN")
+        # a second concurrent authorization must be refused: budget is 1
+        ok2, r2 = authorize_attempt(p, state, cb, 0, "timeout", now=1.0)
+        self.assertFalse(ok2)
+        self.assertEqual(r2, "CIRCUIT_PROBE_BUDGET_EXHAUSTED")
+        # the reserved probe resolves via exactly one record()
+        cb.record(True, now=2.0)
+        self.assertEqual(cb.state(), "CLOSED")
+
+    def test_authorize_attempt_inherits_read_gates(self):
+        s = make_state(attempts_used=POLICY.budget_attempts)
+        ok, reason = authorize_attempt(POLICY, s, CircuitBreaker(POLICY),
+                                       0, "timeout", now=1.0)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "EXHAUSTED_BUDGET")
+        s2 = make_state(circuit="OPEN")
+        ok2, reason2 = authorize_attempt(POLICY, s2, CircuitBreaker(POLICY),
+                                         0, "timeout", now=1.0)
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, "CIRCUIT_OPEN")
+
+    def test_budget_convention_deny_at_exhaustion(self):
+        # attempts_used counts every attempt already made, including
+        # the failure that triggered this decision: budget 5 denies
+        # the next attempt; budget 4 still permits one.
+        s = make_state(attempts_used=POLICY.budget_attempts)
+        ok, reason = should_retry(POLICY, s, 0, "timeout", now=1.0)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "EXHAUSTED_BUDGET")
+        s4 = make_state(attempts_used=POLICY.budget_attempts - 1)
+        ok4, _ = should_retry(POLICY, s4, 0, "timeout", now=1.0)
+        self.assertTrue(ok4)
+
+    def test_verify_chain_rejects_forged_retry_safe(self):
+        pdigest = policy_digest(POLICY)
+        head = new_chain("req-forged", pdigest)
+        attempts = [{"seq": 1, "attempt_index": 0, "error_class": "timeout",
+                     "delay_s": 1.0}]
+        bound = dict(attempts[0])
+        bound["request_id"] = "req-forged"
+        bound["policy_digest"] = pdigest
+        h = extend_chain(head, bound)
+        r = finalize("req-forged", pdigest, attempts, h, "EXHAUSTED")
+        self.assertFalse(r["automatic_retry_safe"])
+        forged = copy.deepcopy(r)
+        forged["automatic_retry_safe"] = True
+        self.assertFalse(verify_chain(forged))
+
+    def test_verify_chain_exact_field_set(self):
+        pd = policy_digest(POLICY)
+        r = finalize("req-fs", pd, [], new_chain("req-fs", pd), "NOT_RETRYABLE")
+        self.assertTrue(verify_chain(r))
+        extra = dict(r)
+        extra["surprise"] = 1
+        self.assertFalse(verify_chain(extra))
+        missing = dict(r)
+        del missing["idempotency"]
+        self.assertFalse(verify_chain(missing))
+
+    def test_non_idempotent_success_not_auto_safe_and_verifies(self):
+        p = RetryPolicy(base_delay_s=1.0, max_delay_s=2.0, max_attempts=5,
+                        deadline_s=100.0, budget_attempts=5,
+                        idempotency="non_idempotent")
+        pdigest = policy_digest(p)
+        head = new_chain("req-ni", pdigest)
+        r = finalize("req-ni", pdigest, [], head, "RETRY_SUCCEEDED",
+                     idempotency="non_idempotent")
+        self.assertTrue(verify_chain(r))
+        self.assertFalse(r["automatic_retry_safe"])
+        forged = copy.deepcopy(r)
+        forged["automatic_retry_safe"] = True
+        self.assertFalse(verify_chain(forged))
+
