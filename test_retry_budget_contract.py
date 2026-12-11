@@ -406,6 +406,137 @@ def test_source_honesty_no_time_or_global_random_import():
     check(rb.GENESIS == "0" * 64, "GENESIS must be sixty-four zeroes")
 
 
+
+
+class _BadRng:
+    def __init__(self, value):
+        self.value = value
+
+    def random(self):
+        return self.value
+
+
+class _ExplodingRng:
+    def random(self):
+        raise RuntimeError("rng exploded")
+
+
+class _LyingReceipt(rb.RetryReceipt):
+    """A forged receipt whose digest() method returns the stored digest."""
+
+    def digest(self):
+        return self.stored_digest
+
+
+def test_hostile_rng_output_rejected_by_delay():
+    schedule = valid_schedule()
+    for bad in (
+        float("nan"),
+        float("inf"),
+        -0.1,
+        1.0,
+        1.5,
+        1,
+        "0.5",
+        None,
+        True,
+    ):
+        rng = _BadRng(bad)
+        expect_value_error(
+            "hostile rng " + repr(bad),
+            lambda rng=rng: schedule.delay(1, rng),
+            "rng.random()",
+        )
+
+
+def test_exploding_rng_spends_no_budget_and_receipts_nothing():
+    governor = make_governor(max_tokens=2, max_attempts=4)
+    fill(governor, 2)
+    governor.rng = _ExplodingRng()
+    try:
+        governor.plan(0)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("exploding rng was swallowed by plan")
+    check(governor.budget.tokens == 2, "failed backoff generation consumed budget")
+    check(governor.budget.total_admitted == 0, "failed backoff generation admitted")
+    check(len(governor.receipts()) == 0, "failed backoff generation receipted")
+    check(governor.verify()["ok"] is True, "empty chain after rng failure invalid")
+
+
+def test_verify_rejects_forged_receipt_that_lies_about_its_digest():
+    governor = make_governor(max_tokens=4, max_attempts=4)
+    fill(governor, 4)
+    for attempt in range(4):
+        governor.plan(attempt)
+    honest = list(governor.receipts())
+    original = honest[1]
+    lying = _LyingReceipt(
+        seq=original.seq,
+        attempt=original.attempt,
+        decision=original.decision,
+        delay_seconds=original.delay_seconds + 0.25,
+        tokens_after=original.tokens_after,
+        prev_digest=original.prev_digest,
+        stored_digest=original.stored_digest,
+    )
+    check(lying.digest() == lying.stored_digest, "lying fixture must be self-consistent")
+    forged = [honest[0], lying, honest[2], honest[3]]
+    result = rb.verify_receipt_chain(forged)
+    check(result["ok"] is False, "forged lying receipt was accepted")
+    check(result["reason"] == "digest_mismatch", "wrong forged reason: " + repr(result))
+    check(result["first_bad_index"] == 1, "wrong forged index: " + repr(result))
+
+
+def test_cumulative_attempt_limit_enforced_across_repeated_plans():
+    governor = make_governor(max_tokens=3, max_attempts=3)
+    fill(governor, 3)
+    for _ in range(3):
+        outcome = governor.plan(0)
+        check(
+            outcome["decision"] == rb.DECISION_RETRY,
+            "cumulative fixture setup must retry",
+        )
+    tokens_before_stop = governor.budget.tokens
+    stopped = governor.plan(0)
+    check(
+        stopped["decision"] == rb.DECISION_STOP,
+        "repeated plans outlived the attempt limit: " + repr(stopped),
+    )
+    check(stopped["delay_seconds"] == 0.0, "cumulative STOP must have zero delay")
+    check(
+        governor.budget.tokens == tokens_before_stop,
+        "cumulative STOP consumed budget",
+    )
+    check(governor.verify()["ok"] is True, "cumulative STOP chain invalid")
+
+
+def test_hold_consumes_rng_draw_but_no_budget():
+    class CountingRng:
+        def __init__(self):
+            self.calls = 0
+
+        def random(self):
+            self.calls += 1
+            return 0.5
+
+    budget = rb.RetryBudget(
+        rb.BudgetConfig(max_tokens=2, tokens_per_request=1, retry_cost=2)
+    )
+    schedule = valid_schedule()
+    rng = CountingRng()
+    governor = rb.RetryGovernor(budget, schedule, rng)
+    governor.record_request()
+    held = governor.plan(0)
+    check(held["decision"] == rb.DECISION_HOLD, "fixture must hold")
+    check(held["delay_seconds"] == 0.0, "HOLD delay must be zero")
+    check(governor.budget.tokens == 1, "HOLD consumed budget")
+    check(rng.calls == 1, "HOLD must still consume its RNG draw")
+    check(held["receipt"].tokens_after == 1, "HOLD receipt token state wrong")
+
+
+
 def main():
     tests = [
         (name, value)

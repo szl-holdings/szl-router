@@ -152,9 +152,20 @@ class BackoffSchedule:
         return min(self.max_delay, self.base_delay * 2**attempt)
 
     def delay(self, attempt, rng):
-        """Return full jitter in [min_delay, ceiling] using injected rng."""
+        """Return full jitter in [min_delay, ceiling] using injected rng.
+
+        The injected RNG output is validated before use: it must be a
+        real finite float in [0.0, 1.0).  A hostile or broken RNG raises
+        ValueError instead of producing a malformed delay that could be
+        receipted or silently corrupt the jitter distribution.
+        """
         ceiling = self.ceiling(attempt)
-        return self.min_delay + rng.random() * (ceiling - self.min_delay)
+        draw = rng.random()
+        if type(draw) is not float or not math.isfinite(draw):
+            raise ValueError("rng.random() must return a finite float")
+        if draw < 0.0 or draw >= 1.0:
+            raise ValueError("rng.random() must be in [0.0, 1.0)")
+        return self.min_delay + draw * (ceiling - self.min_delay)
 
     def schedule(self):
         """Return all deterministic exponential ceilings, without jitter."""
@@ -167,6 +178,30 @@ class BackoffSchedule:
             raise ValueError(
                 f"attempt must be in [0, {self.max_attempts})"
             )
+
+
+def _recomputed_digest(seq, attempt, decision, delay_seconds, tokens_after, prev_digest):
+    """Recompute a receipt digest from raw fields, trusting no method.
+
+    Chain verification uses this function instead of RetryReceipt.digest so
+    a tampered or subclassed receipt cannot forge a verdict by overriding an
+    object method.  The canonical payload is rebuilt from the extracted raw
+    field values with the same sorted-key compact JSON rules.
+    """
+    payload = json.dumps(
+        {
+            "attempt": attempt,
+            "decision": decision,
+            "delay_seconds": delay_seconds,
+            "seq": seq,
+            "tokens_after": tokens_after,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    material = RECEIPT_VERSION + "|" + prev_digest + "|" + payload
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -202,11 +237,15 @@ class RetryReceipt:
         )
 
     def digest(self):
-        """Recompute the digest from version, linkage, and canonical payload."""
-        material = (
-            RECEIPT_VERSION + "|" + self.prev_digest + "|" + self.canonical_json()
+        """Recompute the digest via the shared raw-field helper."""
+        return _recomputed_digest(
+            self.seq,
+            self.attempt,
+            self.decision,
+            self.delay_seconds,
+            self.tokens_after,
+            self.prev_digest,
         )
-        return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
 def _new_receipt(seq, attempt, decision, delay_seconds, tokens_after, prev_digest):
@@ -235,6 +274,7 @@ class RetryGovernor:
         self.schedule = schedule
         self.rng = rng
         self._receipts = []
+        self._admitted_retries = 0
 
     def record_request(self):
         """Replenish the budget without a receipt: requests are not retries."""
@@ -244,23 +284,36 @@ class RetryGovernor:
         """Return and receipt a retry decision without sleeping or executing.
 
         Attempts at or beyond ``max_attempts`` stop before consuming budget or
-        RNG.  A denied retry remains visible as HOLD and consumes no tokens.
-        A negative attempt is rejected rather than producing a vague receipt.
+        RNG.  max_attempts is also enforced cumulatively: once this governor
+        has admitted that many retries in total, any further plan call STOPs,
+        so repeated plans cannot outlive the attempt budget.  The backoff
+        value is generated and validated before any budget is spent, so a
+        failing or hostile RNG never consumes tokens; a denied retry still
+        consumes its RNG draw, remains visible as HOLD, and consumes no
+        tokens.  A negative attempt is rejected rather than producing a vague
+        receipt.
         """
         if isinstance(attempt, bool) or not isinstance(attempt, int):
             raise ValueError("attempt must be a real int")
         if attempt < 0:
             raise ValueError("attempt must be >= 0")
 
-        if attempt >= self.schedule.max_attempts:
+        if (
+            attempt >= self.schedule.max_attempts
+            or self._admitted_retries >= self.schedule.max_attempts
+        ):
             decision = DECISION_STOP
             delay_seconds = 0.0
-        elif self.budget.admit_retry() == "DENY":
-            decision = DECISION_HOLD
-            delay_seconds = 0.0
         else:
-            decision = DECISION_RETRY
+            # Generate and validate the backoff BEFORE spending budget:
+            # a failing or hostile RNG must never consume tokens.
             delay_seconds = self.schedule.delay(attempt, self.rng)
+            if self.budget.admit_retry() == "DENY":
+                decision = DECISION_HOLD
+                delay_seconds = 0.0
+            else:
+                decision = DECISION_RETRY
+                self._admitted_retries += 1
 
         previous = self.head_digest()
         receipt = _new_receipt(
@@ -376,7 +429,14 @@ def verify_receipt_chain(receipts, *, genesis=GENESIS, expected_head=None):
             return verdict(False, checked, "link_mismatch", index)
 
         try:
-            recomputed = receipt.digest()
+            recomputed = _recomputed_digest(
+                seq,
+                attempt,
+                decision,
+                delay_seconds,
+                tokens_after,
+                prev_digest,
+            )
         except Exception:
             return verdict(False, checked, "malformed_receipt", index)
 
