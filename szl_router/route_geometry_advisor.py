@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
 
 SCHEMA = "szl.route-geometry-advisory/v1"
 STATUS = "ADVISORY_HOLD_UNSIGNED"
@@ -62,10 +63,17 @@ def _canonical(obj) -> str:
                       ensure_ascii=False, allow_nan=False)
 
 
+def _as_float(value, reason: str) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        raise RouteGeometryHold(reason) from None
+
+
 def _finite_float(value) -> float:
     if type(value) is bool or not isinstance(value, (int, float)):
         raise RouteGeometryHold("OBSERVATION_NOT_NUMERIC")
-    number = float(value)
+    number = _as_float(value, "OBSERVATION_NOT_FINITE")
     if not math.isfinite(number):
         raise RouteGeometryHold("OBSERVATION_NOT_FINITE")
     return number
@@ -101,7 +109,7 @@ def _validate_reference(reference, count) -> list:
     for w in reference:
         if type(w) is bool or not isinstance(w, (int, float)):
             raise RouteGeometryHold("REFERENCE_NOT_NUMERIC")
-        number = float(w)
+        number = _as_float(w, "REFERENCE_INVALID")
         if not math.isfinite(number) or number < WEIGHT_FLOOR:
             raise RouteGeometryHold("REFERENCE_INVALID")
         weights.append(number)
@@ -136,18 +144,65 @@ def _validate_constraints(constraints) -> dict:
 
 
 def _discrete_kl(p: list, q: list):
-    """KL(p || q) over the common support, exact. None (undefined) when
-    p assigns mass where q is zero; that case is reported, never
-    silently clamped."""
-    total = 0.0
-    undefined = False
+    """KL of the normalized masses, including every positive component.
+
+    Summing p log(p/q) - p + q avoids cancellation between components.
+    The linear terms cancel analytically for probability distributions.
+    """
+    mass_p, mass_q = math.fsum(p), math.fsum(q)
+    terms = []
     for pi, qi in zip(p, q):
-        if pi > TOLERANCE:
-            if qi <= 0.0:
-                undefined = True
-                break
-            total += pi * math.log(pi / qi)
-    return None if undefined else total
+        pi, qi = pi / mass_p, qi / mass_q
+        if pi == 0:
+            terms.append(qi)
+        elif qi == 0:
+            return None
+        elif abs(pi - qi) <= 0.5 * qi:
+            x = (pi - qi) / qi
+            if abs(x) < 1e-4:
+                # (1+x) log(1+x) - x through x^5 near the removable zero.
+                terms.append(qi * x * x * (0.5 + x * (-1/6 + x * (1/12 - x/20))))
+            else:
+                terms.append(pi * math.log1p(x) - (pi - qi))
+        else:
+            # The ratio can overflow even though both logs are finite.
+            terms.append(pi * (math.log(pi) - math.log(qi)) - (pi - qi))
+    return math.fsum(terms)
+
+
+def _reweight(reference, rows, eta):
+    """Keep the v1 operation order when intermediate products are normal."""
+    try:
+        raw = [w * math.exp(eta * row["utility"]) if w else 0.0
+               for w, row in zip(reference, rows)]
+    except OverflowError:
+        raw = None
+    if raw and all(not q or u >= sys.float_info.min for q, u in zip(reference, raw)):
+        norm = sum(raw)
+        if math.isfinite(norm):
+            weights = [u / norm for u in raw]
+            if all(not q or w > 0 for q, w in zip(reference, weights)):
+                return weights, norm
+
+    # Oversized exponentials can still have representable weighted products.
+    scores = [math.log(w) + eta * row["utility"] if w else -math.inf
+              for w, row in zip(reference, rows)]
+    peak = max(scores)
+    if not math.isfinite(peak):
+        raise RouteGeometryHold("STEP_OVERFLOW")
+    scaled = [math.exp(score - peak) for score in scores]
+    total = math.fsum(scaled)
+    try:
+        # A shifted sum alone would misrepresent the original operation.
+        norm = math.exp(peak + math.log(total))
+    except OverflowError:
+        raise RouteGeometryHold("STEP_OVERFLOW") from None
+    if norm == 0.0:
+        raise RouteGeometryHold("STEP_OVERFLOW")
+    weights = [u / total for u in scaled]
+    if any(w == 0 and q > 0 for w, q in zip(weights, reference)):
+        raise RouteGeometryHold("STEP_SUPPORT_UNDERFLOW")
+    return weights, norm
 
 
 def evaluate_route_proposal(proposal, constraints=None) -> dict:
@@ -175,17 +230,11 @@ def evaluate_route_proposal(proposal, constraints=None) -> dict:
     eta = proposal.get("eta")
     if type(eta) is bool or not isinstance(eta, (int, float)):
         raise RouteGeometryHold("ETA_INVALID")
-    eta = float(eta)
+    eta = _as_float(eta, "ETA_OUT_OF_RANGE")
     if not math.isfinite(eta) or not MIN_ETA < eta <= MAX_ETA:
         raise RouteGeometryHold("ETA_OUT_OF_RANGE")
 
-    unnormalized = [
-        reference[i] * math.exp(eta * rows[i]["utility"])
-        for i in range(len(rows))]
-    norm = sum(unnormalized)
-    if not math.isfinite(norm) or norm <= 0.0:
-        raise RouteGeometryHold("STEP_OVERFLOW")
-    weights = [u / norm for u in unnormalized]
+    weights, norm = _reweight(reference, rows, eta)
 
     if cons["max_weight"] is not None and any(
             w > cons["max_weight"] + TOLERANCE for w in weights):
