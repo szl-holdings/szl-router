@@ -1,4 +1,4 @@
-# Gitleaks baseline for szl-router - CTO lap 2026-12-10.
+# Gitleaks baseline for szl-router - CTO lap 2026-12-10; v3 blindness fix 2026-12-11.
 # HONEST SCOPE: the ONLY suppressed findings are the 10 known false
 # positives receipted in CI workflow run 48643831580 (job 149500356149):
 # design-token filename fields (szl-tokens.css content hashes) and a
@@ -9,17 +9,25 @@
 # fork A/B adjudication; nemotron guardrail honored: suppression is
 # bound to exact commit SHAs and exact hex-bounded key patterns on
 # the five affected paths ONLY - any NEW finding still fails CI.
-title = "szl-router gitleaks baseline (design-token manifest false positives only)"
+# v3 CORRECT SCHEMA (2026-12-11): gitleaks v8.21.2 parses the GLOBAL
+# allowlist only as a singular [allowlist] table - the previous
+# [[allowlists]] array parsed to nothing, and without [extend]
+# useDefault a custom config replaces ALL default rules, so this
+# scan was green while blind since 2026-12-10. Default rules are
+# now ACTIVE (A/B verified on planted secrets). The two original
+# allowlist blocks are merged; OR-matched, union semantics.
 
-[[allowlists]]
-description = "Merged history commits carrying only the 10 receipted false positives"
+title = "szl-router gitleaks baseline (default rules + design-token manifest false positives only)"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Merged history commits carrying only the 10 receipted false positives; brand-kit design-token digest lines: content hashes and bundle commit SHA, never credentials"
 commits = [
   "8b664752c7b86e61cd66c83c4d87253e33e55078",
   "2f8762c7012110c0374dab67f79ff87d10bb78db",
 ]
-
-[[allowlists]]
-description = "Brand-kit design-token digest lines: content hashes and bundle commit SHA, never credentials"
 paths = [
   'router_control/static/szl/PROJECTION\.json',
   'router_control/static/szl/SOURCE\.json',
