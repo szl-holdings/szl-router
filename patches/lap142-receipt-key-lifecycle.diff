@@ -1,1 +1,306 @@
-"[Reading 1 lines from start (total: 1 lines, 0 remaining)]\n\n--- a/szl_router/receipts.py\\n+++ b/szl_router/receipts.py\\n@@\\n import base64\\n import hashlib\\n import json\\n import os\\n+import signal\\n import threading\\n+from datetime import datetime, timezone\\n+from uuid import uuid4\\n from typing import Any, Dict, Optional, Tuple\\n@@\\n class _KeyState:\\n@@\\n         self.library_available: bool = False\\n+        self.key_id: Optional[str] = None\\n+        self.created_at: Optional[str] = None\\n+        self.alg: str = \\\"UNSIGNED\\\"\\n+        self.key_path: Optional[str] = None\\n+        self.key_mtime_ns: Optional[int] = None\\n+        self.reload_requested: bool = False\\n+        self.keys: Dict[str, Dict[str, Any]] = {}\\n+        self.session_id: str = uuid4().hex\\n+        self.signed_total: int = 0\\n+        self.unsigned_total: int = 0\\n+        self.unsigned_by_reason: Dict[str, int] = {}\\n@@\\n _INITIALIZED = False\\n+\\n+\\n+def _utc_now() -> str:\\n+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace(\\\"+00:00\\\", \\\"Z\\\")\\n+\\n+\\n+def _public_key_id(public_pem: bytes) -> str:\\n+    return \\\"sha256:\\\" + hashlib.sha256(public_pem).hexdigest()\\n+\\n+\\n+def _request_reload(signum=None, frame=None) -> None:\\n+    # A handler only sets a flag: no file I/O, logging, or key parsing in signal context.\\n+    with _INIT_LOCK:\\n+        _STATE.reload_requested = True\\n+\\n+\\n+def _record_key(private_pem: Optional[bytes], public_pem: Optional[bytes], *, source: str,\\n+                ephemeral: bool, path: Optional[str] = None,\\n+                mtime_ns: Optional[int] = None) -> None:\\n+    assert public_pem is not None\\n+    key_id = _public_key_id(public_pem)\\n+    previous = _STATE.key_id\\n+    if previous is not None and previous != key_id and previous in _STATE.keys:\\n+        _STATE.keys[previous][\\\"status\\\"] = \\\"retired\\\"\\n+        _STATE.keys[previous][\\\"retired_at\\\"] = _utc_now()\\n+    created_at = _utc_now()\\n+    _STATE.keys[key_id] = {\\n+        \\\"key_id\\\": key_id,\\n+        \\\"public_key_pem\\\": public_pem.decode(\\\"ascii\\\"),\\n+        \\\"alg\\\": \\\"ECDSA_P256_SHA256\\\",\\n+        \\\"status\\\": \\\"active\\\",\\n+        \\\"created_at\\\": created_at,\\n+        \\\"retired_at\\\": None,\\n+    }\\n+    _STATE.private_pem = private_pem\\n+    _STATE.public_pem = public_pem\\n+    _STATE.key_id = key_id\\n+    _STATE.created_at = created_at\\n+    _STATE.alg = \\\"ECDSA_P256_SHA256\\\"\\n+    _STATE.source = source\\n+    _STATE.ephemeral = ephemeral\\n+    _STATE.key_path = path\\n+    _STATE.key_mtime_ns = mtime_ns\\n+\\n+\\n+def _refresh_file_key(log=print) -> None:\\n+    \\\"\\\"\\\"Refresh only file-backed keys; invalid replacements never displace a valid key.\\\"\\\"\\\"\\n+    with _INIT_LOCK:\\n+        if not _STATE.key_path:\\n+            _STATE.reload_requested = False\\n+            return\\n+        try:\\n+            stat = os.stat(_STATE.key_path)\\n+            if (not _STATE.reload_requested and _STATE.key_mtime_ns is not None\\n+                    and stat.st_mtime_ns == _STATE.key_mtime_ns):\\n+                return\\n+            with open(_STATE.key_path, \\\"rb\\\") as fh:\\n+                private_pem = fh.read()\\n+            public_pem = _derive_public_pem(private_pem)\\n+            _record_key(private_pem, public_pem, source=f\\\"file:{_STATE.key_path}\\\",\\n+                        ephemeral=False, path=_STATE.key_path,\\n+                        mtime_ns=stat.st_mtime_ns)\\n+            log(f\\\"[szl-router] receipt signing key active: {_STATE.key_id}\\\")\\n+        except Exception as e:  # noqa: BLE001 - retain last known-good key\\n+            log(f\\\"[szl-router] receipt key reload failed ({e}); retaining previous key.\\\")\\n+        finally:\\n+            _STATE.reload_requested = False\\n+\\n+\\n+def _unsigned_reason() -> str:\\n+    if not _STATE.library_available:\\n+        return \\\"library_absent\\\"\\n+    return \\\"keyless_disabled\\\"\\n+\\n+\\n+def _record_unsigned(reason: str) -> None:\\n+    with _INIT_LOCK:\\n+        _STATE.unsigned_total += 1\\n+        _STATE.unsigned_by_reason[reason] = _STATE.unsigned_by_reason.get(reason, 0) + 1\\n+\\n+\\n+def public_keys() -> Dict[str, Any]:\\n+    \\\"\\\"\\\"Public discovery snapshot. Retention is process-local, never secret material.\\\"\\\"\\\"\\n+    init_signing()\\n+    _refresh_file_key()\\n+    with _INIT_LOCK:\\n+        return {\\n+            \\\"keys\\\": [dict(v) for v in _STATE.keys.values()],\\n+            \\\"active\n[executed on device: betterwithage (0db48ea2-42bb-4903-be97-0244dd293851)]"
+--- a/szl_router/receipts.py
++++ b/szl_router/receipts.py
+@@ -27,7 +27,10 @@
+ import hashlib
+ import json
+ import os
++import signal
+ import threading
++from datetime import datetime, timezone
++from uuid import uuid4
+ from typing import Any, Dict, Optional, Tuple
+ 
+ ORGAN = "szl-router"
+@@ -49,11 +52,136 @@
+         self.source: str = "uninitialized"
+         self.ephemeral: bool = False
+         self.library_available: bool = False
++        self.key_id: Optional[str] = None
++        self.created_at: Optional[str] = None
++        self.alg: str = "UNSIGNED"
++        self.key_path: Optional[str] = None
++        self.key_mtime_ns: Optional[int] = None
++        self.reload_requested: bool = False
++        self.keys: Dict[str, Dict[str, Any]] = {}
++        self.session_id: str = uuid4().hex
++        self.signed_total: int = 0
++        self.unsigned_total: int = 0
++        self.unsigned_by_reason: Dict[str, int] = {}
+ 
+ 
+ _STATE = _KeyState()
+ _INIT_LOCK = threading.Lock()
+ _INITIALIZED = False
++
++
++def _utc_now() -> str:
++    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
++
++
++def _public_key_id(public_pem: bytes) -> str:
++    return "sha256:" + hashlib.sha256(public_pem).hexdigest()
++
++
++def _request_reload(signum=None, frame=None) -> None:
++    # A handler only sets a flag: no file I/O, logging, or key parsing in signal context.
++    with _INIT_LOCK:
++        _STATE.reload_requested = True
++
++
++def _record_key(private_pem: Optional[bytes], public_pem: Optional[bytes], *, source: str,
++                ephemeral: bool, path: Optional[str] = None,
++                mtime_ns: Optional[int] = None) -> None:
++    assert public_pem is not None
++    key_id = _public_key_id(public_pem)
++    previous = _STATE.key_id
++    if previous is not None and previous != key_id and previous in _STATE.keys:
++        _STATE.keys[previous]["status"] = "retired"
++        _STATE.keys[previous]["retired_at"] = _utc_now()
++    created_at = _utc_now()
++    _STATE.keys[key_id] = {
++        "key_id": key_id,
++        "public_key_pem": public_pem.decode("ascii"),
++        "alg": "ECDSA_P256_SHA256",
++        "status": "active",
++        "created_at": created_at,
++        "retired_at": None,
++    }
++    _STATE.private_pem = private_pem
++    _STATE.public_pem = public_pem
++    _STATE.key_id = key_id
++    _STATE.created_at = created_at
++    _STATE.alg = "ECDSA_P256_SHA256"
++    _STATE.source = source
++    _STATE.ephemeral = ephemeral
++    _STATE.key_path = path
++    _STATE.key_mtime_ns = mtime_ns
++
++
++def _refresh_file_key(log=print) -> None:
++    """Refresh only file-backed keys; invalid replacements never displace a valid key."""
++    with _INIT_LOCK:
++        if not _STATE.key_path:
++            _STATE.reload_requested = False
++            return
++        try:
++            stat = os.stat(_STATE.key_path)
++            if (not _STATE.reload_requested and _STATE.key_mtime_ns is not None
++                    and stat.st_mtime_ns == _STATE.key_mtime_ns):
++                return
++            with open(_STATE.key_path, "rb") as fh:
++                private_pem = fh.read()
++            public_pem = _derive_public_pem(private_pem)
++            _record_key(private_pem, public_pem, source=f"file:{_STATE.key_path}",
++                        ephemeral=False, path=_STATE.key_path,
++                        mtime_ns=stat.st_mtime_ns)
++            log(f"[szl-router] receipt signing key active: {_STATE.key_id}")
++        except Exception as e:  # noqa: BLE001 - retain last known-good key
++            log(f"[szl-router] receipt key reload failed ({e}); retaining previous key.")
++        finally:
++            _STATE.reload_requested = False
++
++
++def _unsigned_reason() -> str:
++    if not _STATE.library_available:
++        return "library_absent"
++    return "keyless_disabled"
++
++
++def _record_unsigned(reason: str) -> None:
++    with _INIT_LOCK:
++        _STATE.unsigned_total += 1
++        _STATE.unsigned_by_reason[reason] = _STATE.unsigned_by_reason.get(reason, 0) + 1
++
++
++def _record_signed() -> None:
++    with _INIT_LOCK:
++        _STATE.signed_total += 1
++
++
++def public_keys() -> Dict[str, Any]:
++    """Public discovery snapshot. Retention is process-local, never secret material."""
++    init_signing()
++    _refresh_file_key()
++    with _INIT_LOCK:
++        return {
++            "keys": [dict(v) for v in _STATE.keys.values()],
++            "active_key_id": _STATE.key_id,
++            "ephemeral": _STATE.ephemeral,
++        }
++
++
++def audit() -> Dict[str, Any]:
++    """Process-local audit snapshot; neither durable nor a complete history."""
++    init_signing()
++    _refresh_file_key()
++    with _INIT_LOCK:
++        ephemeral_public_key_pem = None
++        if _STATE.ephemeral and _STATE.public_pem is not None:
++            ephemeral_public_key_pem = _STATE.public_pem.decode("ascii")
++        return {
++            "session_id": _STATE.session_id,
++            "unsigned_total": _STATE.unsigned_total,
++            "unsigned_by_reason": dict(_STATE.unsigned_by_reason),
++            "signed_total": _STATE.signed_total,
++            "active_key_id": _STATE.key_id,
++            "ephemeral_public_key_pem": ephemeral_public_key_pem,
++        }
+ 
+ 
+ def _env_truthy(name: str, default: bool) -> bool:
+@@ -95,6 +223,18 @@
+             return _STATE
+         _STATE.library_available = True
+ 
++        # Signal setup is best-effort: it can be unavailable on a platform or
++        # forbidden outside the main thread. mtime detection remains available.
++        try:
++            sighup = getattr(signal, "SIGHUP", None)
++            if sighup is not None:
++                signal.signal(sighup, _request_reload)
++        except Exception:  # noqa: BLE001 - lifecycle setup must not break routing
++            pass
++
++        key_path: Optional[str] = None
++        key_mtime_ns: Optional[int] = None
++
+         pem = os.environ.get("SZL_RECEIPT_KEY_PEM", "").strip()
+         if pem:
+             _STATE.private_pem = pem.encode("utf-8")
+@@ -103,33 +243,57 @@
+             path = os.environ.get("SZL_RECEIPT_KEY_FILE", "").strip()
+             if path:
+                 try:
++                    stat = os.stat(path)
+                     with open(path, "rb") as fh:
+                         _STATE.private_pem = fh.read()
+                     _STATE.source = f"file:{path}"
++                    key_path = path
++                    key_mtime_ns = stat.st_mtime_ns
+                 except Exception as e:  # noqa: BLE001
+                     log(f"[szl-router] could not read SZL_RECEIPT_KEY_FILE={path!r}: "
+                         f"{e} — falling back to an ephemeral session key.")
+ 
+         if _STATE.private_pem:
+             try:
+-                _STATE.public_pem = _derive_public_pem(_STATE.private_pem)
++                public_pem = _derive_public_pem(_STATE.private_pem)
++                _record_key(
++                    _STATE.private_pem,
++                    public_pem,
++                    source=_STATE.source,
++                    ephemeral=False,
++                    path=key_path,
++                    mtime_ns=key_mtime_ns,
++                )
+             except Exception as e:  # noqa: BLE001
+                 log(f"[szl-router] configured signing key is invalid ({e}); "
+                     "discarding it and generating an ephemeral session key.")
+                 _STATE.private_pem = None
++                _STATE.public_pem = None
+ 
+         if not _STATE.private_pem:
+             if _env_truthy("SZL_RECEIPT_EPHEMERAL", default=True):
+-                priv, pub = sr.generate_keypair()
+-                _STATE.private_pem = priv
+-                _STATE.public_pem = pub
+-                _STATE.ephemeral = True
+-                _STATE.source = "ephemeral-session-key"
+-                log("[szl-router] no SZL_RECEIPT_KEY_PEM/FILE set — generated an "
+-                    "EPHEMERAL session signing key (honest: a per-session identity, "
+-                    "NOT a persistent one). Receipts this session verify against this "
+-                    "PUBLIC key:")
+-                log(pub.decode("ascii").strip())
++                try:
++                    priv, pub = sr.generate_keypair()
++                    _record_key(
++                        priv,
++                        pub,
++                        source="ephemeral-session-key",
++                        ephemeral=True,
++                    )
++                except Exception as e:  # noqa: BLE001 - remain UNSIGNED-honest
++                    _STATE.private_pem = None
++                    _STATE.public_pem = None
++                    _STATE.source = "keyless"
++                    _STATE.ephemeral = False
++                    _STATE.alg = "UNSIGNED"
++                    log(f"[szl-router] ephemeral receipt key setup failed ({e}); "
++                        "receipts are UNSIGNED-honest (signed=false, never fabricated).")
++                else:
++                    log("[szl-router] no SZL_RECEIPT_KEY_PEM/FILE set — generated an "
++                        "EPHEMERAL session signing key (honest: a per-session identity, "
++                        "NOT a persistent one). Receipts this session verify against this "
++                        "PUBLIC key:")
++                    log(pub.decode("ascii").strip())
+             else:
+                 _STATE.source = "keyless"
+                 log("[szl-router] SZL_RECEIPT_EPHEMERAL=0 and no key configured — "
+@@ -243,8 +407,18 @@
+     """
+     sr = _try_import()
+     if sr is None:
++        # No envelope exists, so construction cannot observe or count
++        # library_absent. Operators must use startup/deployment health for it.
+         return None
+-    init_signing()
++
++    try:
++        init_signing()
++        _refresh_file_key()
++    except Exception:  # noqa: BLE001 - lifecycle setup is fail-closed for routing
++        # Retain any last known-good state. If no usable key exists, the library
++        # can still construct its normal unsigned-honest envelope below.
++        pass
++
+     body = build_body(
+         provenance=provenance,
+         model=model,
+@@ -256,7 +430,46 @@
+         grid_context=grid_context,
+     )
+     receipt = sr.Receipt(kind=RECEIPT_KIND, body=body)
+-    return sr.sign_receipt(receipt, _STATE.private_pem, organ=ORGAN)
++
++    # Snapshot the exact key used for this attempt so a concurrent rotation can
++    # never pair a signature with the new key's identifier.
++    with _INIT_LOCK:
++        private_pem = _STATE.private_pem
++        signing_key_id = _STATE.key_id if private_pem is not None else None
++
++    signing_error = False
++    try:
++        envelope = sr.sign_receipt(receipt, private_pem, organ=ORGAN)
++    except Exception:  # noqa: BLE001 - signing failure must not break routing
++        signing_error = True
++        try:
++            # The fallback is constructed by the same library with no key. No
++            # signature, algorithm claim, or verification-key ID is fabricated.
++            envelope = sr.sign_receipt(receipt, None, organ=ORGAN)
++        except Exception:  # noqa: BLE001 - no honest envelope can be constructed
++            _record_unsigned("signing_error")
++            return None
++
++    # Metadata is added only AFTER the library signs its original payload. These
++    # fields are transport/discovery metadata, not silently added DSSE claims.
++    signed = envelope.get("signed") is True
++    envelope["key_id"] = signing_key_id if signed else None
++    envelope["alg"] = "ECDSA_P256_SHA256" if signed else "UNSIGNED"
++    envelope["created_at"] = _utc_now()
++
++    if signed:
++        _record_signed()
++    else:
++        if signing_error or private_pem is not None:
++            reason = "signing_error"
++        else:
++            reason = _unsigned_reason()
++            if reason == "library_absent":
++                # sr was successfully imported above; never fabricate the
++                # startup-only library_absent condition at construction time.
++                reason = "keyless_disabled"
++        _record_unsigned(reason)
++    return envelope
+ 
+ 
+ def encode_header(envelope: Dict[str, Any]) -> str:
