@@ -239,9 +239,11 @@ def evaluate_route_proposal(proposal, constraints=None) -> dict:
     if cons["max_weight"] is not None and any(
             w > cons["max_weight"] + TOLERANCE for w in weights):
         raise RouteGeometryHold("CONSTRAINT_UNSATISFIABLE")
+    # A candidate with zero reference mass can never gain support (the step is
+    # a reweighting), so a positive minimum on it is unsatisfiable and must be
+    # rejected rather than skipped.
     if cons["min_weight"] is not None and any(
-            w + TOLERANCE < cons["min_weight"] and reference[i] > 0.0
-            for i, w in enumerate(weights)):
+            w + TOLERANCE < cons["min_weight"] for w in weights):
         raise RouteGeometryHold("CONSTRAINT_UNSATISFIABLE")
 
     mass_before = sum(reference)
