@@ -172,6 +172,26 @@ class TestFailClosed(unittest.TestCase):
             constraints={"max_weight": 0.5})
         self.assertEqual(out["status"], STATUS)
 
+    def test_min_weight_on_zero_reference_candidate_rejected(self):
+        # Reweighting never creates support, so [1, 0] cannot meet min 0.1.
+        with self.assertRaises(RouteGeometryHold) as ctx:
+            evaluate_route_proposal(
+                proposal([0.0, 5.0], reference=[1.0, 0.0]),
+                constraints={"min_weight": 0.1})
+        self.assertIn("CONSTRAINT_UNSATISFIABLE", str(ctx.exception))
+
+    def test_min_weight_satisfiable_with_full_support(self):
+        out = evaluate_route_proposal(
+            proposal([0.0, 0.0], reference=[0.5, 0.5]),
+            constraints={"min_weight": 0.4})
+        self.assertEqual(out["status"], STATUS)
+
+    def test_min_weight_zero_allows_zero_reference_candidate(self):
+        out = evaluate_route_proposal(
+            proposal([0.0, 5.0], reference=[1.0, 0.0]),
+            constraints={"min_weight": 0.0})
+        self.assertEqual(out["status"], STATUS)
+
     def test_constraints_unknown_key_rejected(self):
         with self.assertRaises(RouteGeometryHold):
             evaluate_route_proposal(
