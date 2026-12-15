@@ -156,3 +156,6 @@ No provider secret is required to inspect or test the deterministic routing and 
 <!-- SZL-PRESERVED-TECHNICAL-BODY:END -->
 
 </details>
+
+---
+Governance: SZLHOLDINGS estate asset, provenance-governed (measured truth doctrine).
