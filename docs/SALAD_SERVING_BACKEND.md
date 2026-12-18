@@ -32,6 +32,7 @@ chat UI in this repo is `router_control/static` (a different app,
 | `SZL_SALAD_SERVING_BASE_URL` | OpenAI-compatible Salad Container Gateway base. Accepts `https://host[:port]` or `https://host[:port]/v1`; a bare host is normalized to `/v1`, and trailing slashes are stripped. |
 | `SZL_SALAD_SERVING_API_KEY` | Sent upstream as `Salad-Api-Key` (Salad Container Gateway auth). Empty or whitespace-only values count as unset. |
 | `SZL_SALAD_SERVING_MODEL` | The model id the Salad endpoint serves (sent as `model`) for ordinary logical-model requests. |
+| `SZL_SALAD_SERVING_AUTH_SCHEME` | Unset or `salad-api-key` (default) sends the key as `Salad-Api-Key`, unchanged. `bearer` sends `Authorization: Bearer <key>` instead, for a llama.cpp server whose Salad gateway auth is off. Any other value fails closed before any upstream call. |
 | `SZL_ROUTER_TOKEN` | Unchanged: chat stays closed (503) until Stephen sets it. |
 
 ### Base-URL contract
