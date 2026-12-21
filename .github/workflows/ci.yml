@@ -216,4 +216,4 @@ jobs:
 
   doctrine:
     name: Doctrine
-    uses: szl-holdings/.github/.github/workflows/doctrine-check.yml@86b933bd2d9393cbbf79366a3a267430c72ea6b3 # main
+    uses: szl-holdings/.github/.github/workflows/doctrine-check.yml@12fd7665c0b925b636efcbecc68c21483d4fa60a # main
