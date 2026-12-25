@@ -51,7 +51,12 @@ def ensure_canonical_space(
     created = False
     try:
         info = api.repo_info(repo_id=TARGET_REPO_ID, repo_type="space")
-    except not_found_error:
+    except not_found_error as exc:
+        # The Hub also wraps 401 responses in RepositoryNotFoundError.
+        # Never turn denied or ambiguous reads into provisioning attempts.
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if status != 404:
+            raise
         api.create_repo(
             repo_id=TARGET_REPO_ID,
             repo_type="space",
