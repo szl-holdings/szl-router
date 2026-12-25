@@ -16,11 +16,14 @@ SPEC.loader.exec_module(bootstrap)
 
 
 class FakeNotFound(Exception):
-    pass
+    def __init__(self, repo_id: str, status: int | None) -> None:
+        super().__init__(repo_id)
+        self.response = SimpleNamespace(status_code=status) if status is not None else None
 
 
 class FakeApi:
-    def __init__(self, *, missing: bool) -> None:
+    def __init__(self, *, missing: bool, status: int | None = 404) -> None:
+        self.status = status
         self.missing = missing
         self.created: list[dict[str, object]] = []
         self.lookups = 0
@@ -29,7 +32,7 @@ class FakeApi:
         self.lookups += 1
         if self.missing:
             self.missing = False
-            raise FakeNotFound(repo_id)
+            raise FakeNotFound(repo_id, self.status)
         return SimpleNamespace(sha="a" * 40, private=False)
 
     def create_repo(self, **kwargs):
@@ -71,6 +74,19 @@ class RouterSpaceBootstrapTests(unittest.TestCase):
             ],
             api.created,
         )
+
+    def test_denied_or_ambiguous_lookup_never_creates(self) -> None:
+        for status in (401, 403, 429, 503, None):
+            with self.subTest(status=status):
+                api = FakeApi(missing=True, status=status)
+                with self.assertRaises(FakeNotFound):
+                    bootstrap.ensure_canonical_space(
+                        api,
+                        bootstrap.TARGET_REPO_ID,
+                        not_found_error=FakeNotFound,
+                    )
+                self.assertEqual(1, api.lookups)
+                self.assertEqual([], api.created)
 
     def test_alternate_target_is_rejected_before_provider_access(self) -> None:
         api = FakeApi(missing=False)
