@@ -21,7 +21,8 @@ CHAT_OK = {"choices": [{"index": 0, "message": {"role": "assistant", "content": 
                         "finish_reason": "stop"}]}
 
 SALAD_ENVS = ("SZL_ROUTER_BACKEND", "SZL_SALAD_SERVING_BASE_URL",
-              "SZL_SALAD_SERVING_API_KEY", "SZL_SALAD_SERVING_MODEL")
+              "SZL_SALAD_SERVING_API_KEY", "SZL_SALAD_SERVING_MODEL",
+              "SZL_SALAD_SERVING_AUTH_SCHEME")
 
 
 @pytest.fixture(autouse=True)
@@ -391,3 +392,34 @@ def test_probe_not_configured_makes_no_call(monkeypatch):
 
     monkeypatch.setattr(core._NO_REDIRECT_OPENER, "open", boom)
     assert core.probe_salad_upstream()["verdict"] == "NOT_CONFIGURED"
+
+
+def test_bearer_auth_scheme_sends_authorization_not_salad_api_key(upstream, monkeypatch):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    monkeypatch.setenv("SZL_SALAD_SERVING_AUTH_SCHEME", "bearer")
+    result = core.chat("szl-large", MESSAGES)
+    assert result["x_szl_provenance"]["provider"] == "salad"
+    name, model, headers = calls[0]
+    assert (name, model) == ("salad", "szl-salad-model")
+    assert headers.get("Authorization") == "Bearer synthetic-salad-key"
+    assert "Salad-Api-Key" not in headers
+
+
+def test_explicit_salad_api_key_scheme_keeps_default_header(upstream, monkeypatch):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    monkeypatch.setenv("SZL_SALAD_SERVING_AUTH_SCHEME", "salad-api-key")
+    core.chat("szl-large", MESSAGES)
+    headers = calls[0][2]
+    assert headers.get("Salad-Api-Key") == "synthetic-salad-key"
+    assert "Authorization" not in headers
+
+
+def test_unknown_auth_scheme_fails_closed_before_upstream(upstream, monkeypatch):
+    calls, _ = upstream
+    arm_salad(monkeypatch)
+    monkeypatch.setenv("SZL_SALAD_SERVING_AUTH_SCHEME", "basic")
+    with pytest.raises(core.BackendConfigError):
+        core.chat("szl-large", MESSAGES)
+    assert calls == []
