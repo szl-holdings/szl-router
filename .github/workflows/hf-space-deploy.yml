@@ -3,17 +3,11 @@ name: Deploy SZL Router flagship Space
 # GitHub is the source authority. This single writer publishes only the fixed
 # SZLHOLDINGS/llm-router-live target. A bounded bootstrap may create that exact
 # canonical Space when absent; no alternate or duplicate target is accepted.
+# The org verifier compares the source binding to main, even if the latest
+# change was outside space/**. Every push advances SOURCE_BINDING.json.
 on:
   push:
     branches: [main]
-    paths:
-      - "space/**"
-      - ".github/workflows/hf-space-deploy.yml"
-      - "scripts/hf_space_bootstrap.py"
-      - "scripts/hf_space_deploy.py"
-      - "scripts/hf_space_drift_check.py"
-      - "scripts/wait_hf_space_runtime.py"
-      - "test_hf_runtime_convergence.py"
 
 permissions:
   contents: read
@@ -27,7 +21,7 @@ jobs:
   deploy:
     name: Publish, restore, and prove exact router Space
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     environment: production
     env:
       HF_SPACE_REPO_ID: SZLHOLDINGS/llm-router-live
@@ -70,7 +64,7 @@ jobs:
               compile(Path(filename).read_bytes(), filename, "exec")
           PY
           python -m unittest discover -s space/tests -p 'test_*.py'
-          python -m unittest test_hf_runtime_convergence.py
+          python -m unittest test_hf_runtime_convergence test_hf_space_deploy test_hf_space_drift_check
           git diff --check
 
       - name: Install exact Hub client
@@ -81,11 +75,21 @@ jobs:
 
       - name: Resolve or bootstrap only the canonical Router Space
         env:
+          GH_TOKEN: ${{ github.token }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           test -n "$HF_TOKEN"
+          # A queued or rerun workflow must never roll an asset back to an older main.
+          test "$GITHUB_REPOSITORY" = "szl-holdings/szl-router"
+          test "$GITHUB_REF" = "refs/heads/main"
+          current_main="$(gh api repos/szl-holdings/szl-router/git/ref/heads/main --jq '.object.sha')"
+          if [[ "$current_main" != "$GITHUB_SHA" ]]; then
+            echo "::error::Router main changed. Refusing to publish a stale source revision."
+            exit 1
+          fi
+          unset GH_TOKEN
           python scripts/hf_space_bootstrap.py \
             --repo-id "$HF_SPACE_REPO_ID" \
             --source-revision "$GITHUB_SHA" \
@@ -94,13 +98,28 @@ jobs:
 
       - name: Publish canonical Space, restore public visibility, and restart
         env:
+          GH_TOKEN: ${{ github.token }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           test -n "$HF_TOKEN"
+          # A queued or rerun workflow must never roll an asset back to an older main.
+          test "$GITHUB_REPOSITORY" = "szl-holdings/szl-router"
+          test "$GITHUB_REF" = "refs/heads/main"
+          current_main="$(gh api repos/szl-holdings/szl-router/git/ref/heads/main --jq '.object.sha')"
+          if [[ "$current_main" != "$GITHUB_SHA" ]]; then
+            echo "::error::Router main changed. Refusing to publish a stale source revision."
+            exit 1
+          fi
+          unset GH_TOKEN
+          parent="$(jq -er --arg sha "$GITHUB_SHA" --arg repo "$HF_SPACE_REPO_ID" '
+            select(.source_revision == $sha and .repo_id == $repo)
+            | .observed_revision | select(type == "string" and test("^[0-9a-f]{40}$"))
+          ' router-space-bootstrap.json)"
           python scripts/hf_space_deploy.py \
             --repo-id "$HF_SPACE_REPO_ID" \
+            --expected-parent "$parent" \
             --source-repository "$GITHUB_REPOSITORY" \
             --source-revision "$GITHUB_SHA" \
             --token "$HF_TOKEN" \

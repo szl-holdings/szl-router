@@ -76,13 +76,15 @@ class ClosedOutputTests(unittest.TestCase):
         api = Mock()
         api.repo_info.side_effect = [
             SimpleNamespace(sha="b" * 40),
+            SimpleNamespace(sha="c" * 40),
             SimpleNamespace(sha="c" * 40, private=False),
             SimpleNamespace(sha="c" * 40, private=False),
         ]
+        api.list_repo_files.return_value = ["server.py", "README.md"]
         def upload(**kwargs):
             release = Path(kwargs["folder_path"])
             self.assertEqual("b" * 40, kwargs["parent_commit"])
-            self.assertEqual("*", kwargs["delete_patterns"])
+            self.assertNotIn("delete_patterns", kwargs)
             expected = dict(self.snapshot())
             expected["SOURCE_BINDING.json"] = (json.dumps(self.binding, indent=2, sort_keys=True) + "\n").encode()
             deploy._validate_release_tree(release, expected)
@@ -90,10 +92,14 @@ class ClosedOutputTests(unittest.TestCase):
         api.upload_folder.side_effect = upload
         factory = Mock(return_value=api)
         argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                "--expected-parent", "b" * 40,
                 "--source-repository", "szl-holdings/szl-router", "--source-revision", self.revision]
         with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(HfApi=factory)}), \
                 patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as output:
             deploy.main()
+        api.list_repo_files.assert_called_once_with(
+            repo_id="SZLHOLDINGS/llm-router-live", repo_type="space", revision="b" * 40
+        )
         api.upload_folder.assert_called_once()
         api.restart_space.assert_called_once_with(repo_id="SZLHOLDINGS/llm-router-live")
         api.update_repo_settings.assert_called_once_with(
@@ -104,12 +110,56 @@ class ClosedOutputTests(unittest.TestCase):
         self.assertEqual(self.revision, receipt["source_revision"])
         self.assertFalse(receipt["space_created"])
 
+    def test_main_stops_before_write_on_stale_or_unowned_space(self):
+        from unittest.mock import Mock
+
+        for head, paths, error in (
+            ("a" * 40, ["README.md"], "since bootstrap"),
+            ("b" * 40, ["README.md", "live-only.txt"], "provider-only"),
+            ("b" * 40, ["README.md", "README.md"], "safe provider"),
+            ("b" * 40, None, "safe provider"),
+            ("b" * 40, ["../unsafe"], "safe provider"),
+        ):
+            with self.subTest(head=head, paths=paths):
+                api = Mock()
+                api.repo_info.return_value = SimpleNamespace(sha=head)
+                api.list_repo_files.return_value = paths
+                hub = SimpleNamespace(HfApi=Mock(return_value=api))
+                argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                        "--expected-parent", "b" * 40, "--source-revision", self.revision,
+                        "--source-repository", "szl-holdings/szl-router"]
+                with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sys, "argv", argv):
+                    with self.assertRaisesRegex(SystemExit, error):
+                        deploy.main()
+                api.upload_folder.assert_not_called()
+                api.update_repo_settings.assert_not_called()
+                api.restart_space.assert_not_called()
+
+    def test_competing_post_upload_write_prevents_restore_and_restart(self):
+        from unittest.mock import Mock
+
+        api = Mock()
+        api.repo_info.side_effect = [SimpleNamespace(sha="b" * 40), SimpleNamespace(sha="d" * 40)]
+        api.list_repo_files.return_value = ["README.md"]
+        api.upload_folder.return_value = SimpleNamespace(oid="c" * 40)
+        hub = SimpleNamespace(HfApi=Mock(return_value=api))
+        argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                "--expected-parent", "b" * 40, "--source-revision", self.revision,
+                "--source-repository", "szl-holdings/szl-router"]
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sys, "argv", argv):
+            with self.assertRaisesRegex(SystemExit, "between upload"):
+                deploy.main()
+        api.upload_folder.assert_called_once()
+        api.update_repo_settings.assert_not_called()
+        api.restart_space.assert_not_called()
+
     def test_main_rejects_dirty_source_before_provider_construction(self):
         from unittest.mock import Mock
 
         factory = Mock()
         (self.space / "server.py").write_bytes(b"dirty\n")
         argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                "--expected-parent", "b" * 40,
                 "--source-revision", self.revision]
         with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(HfApi=factory)}), \
                 patch.object(sys, "argv", argv), self.assertRaises(deploy.PublicationSourceError):

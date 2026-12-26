@@ -50,14 +50,9 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == "workflow_run" ]]; then
             revision="$WORKFLOW_RUN_HEAD_SHA"
           else
-            revision="$(git log -1 --format=%H -- \
-              space \
-              .github/workflows/hf-space-deploy.yml \
-              scripts/hf_space_bootstrap.py \
-              scripts/hf_space_deploy.py \
-              scripts/hf_space_drift_check.py \
-              scripts/wait_hf_space_runtime.py \
-              test_hf_runtime_convergence.py)"
+            # The canonical source includes the exact main revision, not just space/**.
+            test "$GITHUB_REF" = "refs/heads/main"
+            revision="$GITHUB_SHA"
           fi
           if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
             echo "Unable to resolve an exact intended source revision." >&2

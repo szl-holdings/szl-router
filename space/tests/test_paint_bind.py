@@ -255,7 +255,9 @@ class PaintBindTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertNotIn("workflow_dispatch", workflow)
-        self.assertIn("space/**", workflow)
+        # Coverage must include every space/** change and every other main push.
+        self.assertIn("  push:\n    branches: [main]\n", workflow)
+        self.assertNotRegex(workflow, r"(?m)^\s+paths(?:-ignore)?:")
 
 
 if __name__ == "__main__":

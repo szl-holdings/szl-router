@@ -8,7 +8,8 @@ provider topology, or gateway runtime configuration.
 
 Publication order is deliberate:
 
-1. resolve the existing Space and its immutable parent revision;
+1. confirm the existing Space still matches the observed immutable parent,
+   refusing any provider-only files before upload;
 2. upload the exact ``space/`` subtree plus ``SOURCE_BINDING.json``;
 3. restore the existing Space to public visibility;
 4. restart the Docker Space so the new immutable revision is served; and
@@ -289,6 +290,7 @@ def main() -> None:
     parser.add_argument("--space-dir", default="space")
     parser.add_argument("--repo-id", default="SZLHOLDINGS/llm-router-live")
     parser.add_argument("--token", required=True)
+    parser.add_argument("--expected-parent", required=True, help="Exact Hub revision from bootstrap")
     parser.add_argument(
         "--commit-message",
         default="deploy: restore SZL Router flagship from exact GitHub source",
@@ -319,6 +321,9 @@ def main() -> None:
     _validate_readme(space_dir)
     _validate_source_tree(space_dir)
 
+    if args.source_repository != "szl-holdings/szl-router":
+        sys.exit("Only the canonical router repository can publish this Space.")
+    expected_parent = _exact_revision(args.expected_parent, field="Bootstrap Space revision")
     binding = _source_binding(args.source_repository, args.source_revision)
     snapshot = _source_snapshot(space_dir, str(binding["source_revision"]))
     api = HfApi(token=args.token)
@@ -331,16 +336,28 @@ def main() -> None:
         field="Current Space revision",
     )
 
+    if parent_revision != expected_parent:
+        sys.exit("Space changed since bootstrap. Review the new revision before publishing.")
+
     with tempfile.TemporaryDirectory(prefix="szl-router-space-") as temporary:
         release_dir = Path(temporary) / "space"
         expected = _stage_release(release_dir, snapshot, binding)
         _validate_release_tree(release_dir, expected)
+        # Never prune provider-side additions. An intentional removal needs a
+        # separate reviewed reconciliation, including any Hub-only governance files.
+        paths = api.list_repo_files(repo_id=repo_id, repo_type="space", revision=parent_revision)
+        if (not isinstance(paths, list)
+                or not all(isinstance(path, str) and _safe_source_path(path) for path in paths)
+                or len(set(paths)) != len(paths)):
+            sys.exit("Cannot establish a safe provider file inventory.")
+        extra = set(paths).difference(expected)
+        if extra:
+            sys.exit(f"Refusing publication with {len(extra)} provider-only files. Reconcile first.")
         commit = api.upload_folder(
             repo_id=repo_id,
             repo_type="space",
             folder_path=str(release_dir),
             commit_message=args.commit_message,
-            delete_patterns="*",
             parent_commit=parent_revision,
         )
 
@@ -348,6 +365,10 @@ def main() -> None:
         getattr(commit, "oid", ""),
         field="Published Space revision",
     )
+    # Do not change visibility or restart a different revision after a competing write.
+    current = api.repo_info(repo_id=repo_id, repo_type="space")
+    if _exact_revision(getattr(current, "sha", ""), field="Uploaded revision") != published_revision:
+        sys.exit("Space changed between upload and restoration.")
     visibility_method = _restore_public_visibility(api, repo_id)
     _restart_existing_space(api, repo_id)
 
