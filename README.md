@@ -46,9 +46,9 @@ whose hardware, and at what energy/tier.
 
 ## Scope and data boundary
 
-Clinical scope is UNKNOWN: the excerpt does not establish that the repository is non-clinical or state whether patient data or PHI are accepted. The coexistence frontier ships a source-only, no-network capacity advisory. The opt-in Ollama route is fixed to the router process's loopback address, with per-alias digest pins and browser requests bound to the selected local provider.
+This repository is not a clinical tool. Keep patient records and other sensitive data out of demo requests. The optional Ollama route uses loopback and digest-pinned model aliases. Other routes can send requests to an approved upstream.
 
-## 🚀 Quickstart (`docker run`)
+Python 3.11 or later is required. The Hub publishing and test extras require a patched version of filelock. To reproduce the locked development environment, run `uv sync --locked --extra test`.
 
 ## What this is NOT
 
@@ -57,6 +57,8 @@ Clinical scope is UNKNOWN: the excerpt does not establish that the repository is
 - The capacity advisory does not change either router app, launch GPU jobs, route an A11oy request, expose a model port, or grant paid-compute authority.
 - `router_control.app` SHA256 receipts are unsigned content commitments and are distinct from the legacy DSSE receipts of `szl_router.app`.
 - An ephemeral session signing key is a per-session identity, not a persistent one.
+
+## 🚀 Quickstart (`docker run`)
 
 ```bash
 docker build -t szl-router .
