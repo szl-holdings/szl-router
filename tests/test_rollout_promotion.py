@@ -13,6 +13,7 @@ import asyncio
 import json
 import pathlib
 import threading
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -416,14 +417,27 @@ def stub(monkeypatch):
 HI = {"model": "szl-fast", "messages": [{"role": "user", "content": "hi"}]}
 
 
-def test_app_unchanged_without_plan(stub, monkeypatch):
+@pytest.fixture
+def receipt_bodies(stub, monkeypatch):
+    bodies = []
+
+    def capture(**kwargs):
+        bodies.append(app_mod.receipts.build_body(**kwargs))
+
+    monkeypatch.setattr(app_mod.receipts, "build_envelope", capture)
+    return bodies
+
+
+def test_app_unchanged_without_plan(stub, monkeypatch, receipt_bodies):
     monkeypatch.setattr(app_mod, "_ROLLOUT", ro.Rollout(None))
     r = _post(HI)
     assert r.status_code == 200 and "x-szl-rollout" not in r.headers
     assert stub == ["szl-fast"]
+    assert "rollout" not in receipt_bodies[0]
+    assert "rollout" not in r.json()["x_szl_provenance"]
 
 
-def test_app_canary_arm_and_shadow_never_returned(stub, monkeypatch):
+def test_app_canary_arm_and_shadow_never_returned(stub, monkeypatch, receipt_bodies):
     pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0, mac_key=KEY)
     pub.set_route("szl-fast", stable="szl-fast", canary="szl-large", canary_weight_pct=100.0,
                   shadow=True, shadow_target="szl-coder")
@@ -439,6 +453,48 @@ def test_app_canary_arm_and_shadow_never_returned(stub, monkeypatch):
     hdr = json.loads(r.headers["x-szl-rollout"])
     assert hdr["arm"] == "canary" and hdr["plan_id"] == pub.plan_id and hdr["plan_version"] == 1
     assert mirrored == ["szl-coder"] and "SHADOW" not in r.text
+    body, = receipt_bodies
+    assert body["rollout"] == hdr == r.json()["x_szl_provenance"]["rollout"]
+    assert body["model"] == hdr["target"] == stub[0] == "szl-large"
+    assert body["observer"]["requested_model"] == hdr["route"] == HI["model"]
+    assert body["request_digest"] == app_mod.receipts.request_digest(HI["model"], HI["messages"])
+
+
+@pytest.mark.parametrize("canary,target,arm", [
+    ("szl-large", "szl-large", "canary"),
+    ("unknown-model", "szl-coder", "stable"),
+    (None, "szl-fast", None),
+])
+def test_app_failure_reports_final_selection_without_mirroring(
+        stub, monkeypatch, receipt_bodies, canary, target, arm):
+    if canary is None:
+        monkeypatch.setattr(app_mod, "_ROLLOUT", ro.Rollout(None))
+    else:
+        pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0, mac_key=KEY)
+        pub.set_route("szl-fast", stable="szl-coder", canary=canary, canary_weight_pct=100.0,
+                      shadow=True, shadow_target="szl-fast")
+        monkeypatch.setattr(app_mod, "_ROLLOUT", _rollout(Box(pub.build())))
+
+    attempt = app_mod.core.Attempt("test", "upstream", ok=False, status=503)
+
+    def fail(model, messages, **kwargs):
+        assert model == target
+        raise app_mod.core.RouterError("unavailable", [attempt])
+
+    monkeypatch.setattr(app_mod.core, "chat", fail)
+    monkeypatch.setattr(app_mod._SHADOW, "mirror", lambda *args: pytest.fail("mirrored failure"))
+    r = _post(HI)
+    assert r.status_code == 502
+    assert not receipt_bodies and "x-szl-receipt" not in r.headers
+    prov = r.json()["x_szl_provenance"]
+    assert prov["attempts"] == [vars(attempt)]
+    if arm is None:
+        assert "x-szl-rollout" not in r.headers and "rollout" not in prov
+    else:
+        block = json.loads(r.headers["x-szl-rollout"])
+        assert prov["rollout"] == block
+        assert block["route"] == HI["model"] and block["target"] == target
+        assert block["arm"] == arm and block["plan_id"] == pub.plan_id
 
 
 def test_app_tampered_plan_serves_stable(stub, monkeypatch):
@@ -598,7 +654,62 @@ def test_absolute_ceiling_breach_rolls_back_even_with_tiny_stable_baseline():
     assert d.verdict == pr.VERDICT_ROLLBACK and "slo_breach:p95_latency" in d.reasons
 
 
-@pytest.mark.parametrize("src", ["UNKNOWN", "unknown", "", "   "])
+@pytest.mark.parametrize("stable", [
+    None,
+    pr.ArmStats(),
+    pr.ArmStats(requests=0, errors=0),
+    pr.ArmStats(requests=500, errors=501, p95_ms=float("nan")),
+])
+@pytest.mark.parametrize("overrides,metric", [
+    (dict(c_err=2), "error_rate"),
+    (dict(c_err=0, c_p95=8001), "p95_latency"),
+])
+def test_absolute_rollback_without_usable_baseline(stable, overrides, metric):
+    ev = replace(_ev(n=50, **overrides), stable=stable)
+    c = pr.PromotionController(ev.route)
+    d = c.evaluate(ev, now=NOW)
+    assert d.verdict == pr.VERDICT_ROLLBACK and d.reasons == [f"slo_breach:{metric}"]
+    assert c.stage_pct == 0 and pr.verify_chain(c.history)
+
+
+@pytest.mark.parametrize("ev", [
+    _ev(n=49, c_err=10, c_p95=9000),
+    _ev(c_err=100, c_p95=9000, age=901),
+    _ev(c_err=0, c_p95=8000),
+])
+def test_missing_baseline_cannot_promote_or_bypass_rollback_guards(ev):
+    c = pr.PromotionController(ev.route, pr.SLOPolicy(max_auto_stage_pct=100.0))
+    d = c.evaluate(replace(ev, stable=None), now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and c.stage_pct == 1.0
+
+
+@pytest.mark.parametrize("changes,metric", [
+    (dict(errors=1001), "error_rate"),
+    (dict(errors=True), "error_rate"),
+    (dict(p95_ms=-1), "p95_latency"),
+    (dict(p95_ms=float("nan")), "p95_latency"),
+    (dict(requests=10**400), "error_rate"),
+])
+def test_invalid_canary_metrics_cannot_trigger_a_decision(changes, metric):
+    ev = _ev()
+    c = pr.PromotionController(ev.route, pr.SLOPolicy(max_auto_stage_pct=100.0))
+    d = c.evaluate(replace(ev, canary=replace(ev.canary, **changes)), now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and d.checks[metric] == "UNKNOWN"
+    assert pr.verify_chain(c.history)
+
+
+@pytest.mark.parametrize("arm", ["stable", "canary"])
+@pytest.mark.parametrize("rate", [-0.01, 1.01, True, float("inf"), 10**400])
+def test_invalid_refusal_rates_are_unknown(arm, rate):
+    ev = _ev()
+    ev = replace(ev, **{arm: replace(getattr(ev, arm), refusal_rate=rate)})
+    c = pr.PromotionController(ev.route, pr.SLOPolicy(max_auto_stage_pct=100.0))
+    d = c.evaluate(ev, now=NOW)
+    assert d.verdict == pr.VERDICT_HOLD and d.checks["refusal_rate"] == "UNKNOWN"
+    assert pr.verify_chain(c.history)
+
+
+@pytest.mark.parametrize("src", ["UNKNOWN", "unknown", "", "   ", float("nan")])
 def test_evidence_with_unknown_source_never_promotes(src):
     c = pr.PromotionController("szl-fast", pr.SLOPolicy(max_auto_stage_pct=100.0))
     ev = _ev()
@@ -732,7 +843,8 @@ def test_shadow_join_uses_one_overall_budget():
 
 # -- unknown plan target falls back to the verified stable target --
 
-def test_app_unknown_canary_target_serves_plan_stable_not_requested_model(stub, monkeypatch):
+def test_app_unknown_canary_target_serves_plan_stable_not_requested_model(
+        stub, monkeypatch, receipt_bodies):
     pub = rp.PlanPublisher(clock=lambda: NOW, max_auto_stage_pct=100.0, mac_key=KEY)
     pub.set_route("szl-fast", stable="szl-large", canary="no-such-model-xyz",
                   canary_weight_pct=100.0, approved_by="test")
@@ -743,6 +855,8 @@ def test_app_unknown_canary_target_serves_plan_stable_not_requested_model(stub, 
     hdr = json.loads(r.headers["x-szl-rollout"])
     assert hdr["arm"] == "stable" and hdr["target"] == "szl-large"
     assert hdr["reason"] == "target_unknown_fallback_stable"
+    assert receipt_bodies[0]["rollout"] == hdr
+    assert receipt_bodies[0]["model"] == hdr["target"]
 
 
 def test_app_unknown_targets_everywhere_fall_back_to_requested_model(stub, monkeypatch):

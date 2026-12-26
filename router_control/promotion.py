@@ -91,8 +91,8 @@ class ArmStats:
 @dataclass(frozen=True)
 class Evidence:
     route: str
-    stable: ArmStats
-    canary: ArmStats
+    stable: Optional[ArmStats]
+    canary: Optional[ArmStats]
     heldout_delta: Optional[float] = None
     heldout_samples: Optional[int] = None
     observed_at: Optional[float] = None  # unix seconds
@@ -123,11 +123,14 @@ class Decision:
 
 
 def _is_count(v: Any) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+    return isinstance(v, int) and _finite(v) and v >= 0
 
 
 def _finite(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    try:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:  # integer too large for floating-point telemetry
+        return False
 
 
 def canonical_sha256(body: Dict[str, Any]) -> str:
@@ -162,40 +165,45 @@ class PromotionController:
         fresh = _finite(ev.observed_at) and 0 <= now - ev.observed_at <= p.max_evidence_age_s
         c["evidence_fresh"] = "PASS" if fresh else "UNKNOWN"
 
-        n = ev.canary.requests if _is_count(ev.canary.requests) else None
-        sn = ev.stable.requests if _is_count(ev.stable.requests) else None
-        ce, se = ev.canary.error_rate, ev.stable.error_rate
+        canary = ev.canary if isinstance(ev.canary, ArmStats) else ArmStats()
+        stable = ev.stable if isinstance(ev.stable, ArmStats) else ArmStats()
+        n = canary.requests if _is_count(canary.requests) else None
+        sn = stable.requests if _is_count(stable.requests) else None
 
         src = ev.source.strip().upper() if isinstance(ev.source, str) else ""
         c["evidence_source"] = "PASS" if src and src != "UNKNOWN" else "UNKNOWN"
         c["stable_samples"] = "PASS" if sn is not None and sn >= p.min_stable_samples_promote else "UNKNOWN"
 
-        def _gate(abs_breach: Optional[bool], cmp_breach: Optional[bool]) -> str:
-            """Absolute ceilings need canary samples; comparisons need both arms."""
-            if abs_breach is None or cmp_breach is None or n is None:
+        def _gate(abs_breach: bool, cmp_breach: Optional[bool]) -> str:
+            """Only a comparison or a promotion requires a usable baseline."""
+            if n is None or n < p.min_samples_rollback:
                 return "UNKNOWN"
-            if n >= p.min_samples_rollback:
-                if abs_breach:
-                    return "FAIL"
-                if cmp_breach and sn is not None and sn >= p.min_samples_rollback:
-                    return "FAIL"
-            if n < p.min_samples_promote or sn is None or sn < p.min_stable_samples_promote:
+            if abs_breach:
+                return "FAIL"
+            if cmp_breach is None or sn is None or sn < p.min_samples_rollback:
                 return "UNKNOWN"
-            return "FAIL" if (abs_breach or cmp_breach) else "PASS"
+            if cmp_breach:
+                return "FAIL"
+            if n < p.min_samples_promote or sn < p.min_stable_samples_promote:
+                return "UNKNOWN"
+            return "PASS"
 
-        if ce is None or se is None:
+        ce, se = canary.error_rate, stable.error_rate
+        if ce is None:
             c["error_rate"] = "UNKNOWN"
         else:
-            c["error_rate"] = _gate(ce > p.max_error_rate, ce > se + p.error_rate_margin)
+            c["error_rate"] = _gate(
+                ce > p.max_error_rate, ce > se + p.error_rate_margin if se is not None else None)
 
-        cp, sp = ev.canary.p95_ms, ev.stable.p95_ms
-        if not (_finite(cp) and _finite(sp)) or cp < 0 or sp < 0:
+        cp, sp = canary.p95_ms, stable.p95_ms
+        if not _finite(cp) or cp < 0:
             c["p95_latency"] = "UNKNOWN"
         else:
-            c["p95_latency"] = _gate(cp > p.max_p95_ms, cp > sp * p.p95_ratio)
+            c["p95_latency"] = _gate(
+                cp > p.max_p95_ms, cp > sp * p.p95_ratio if _finite(sp) and sp >= 0 else None)
 
-        cr, sr = ev.canary.refusal_rate, ev.stable.refusal_rate
-        if _finite(cr) and _finite(sr):
+        cr, sr = canary.refusal_rate, stable.refusal_rate
+        if _finite(cr) and 0 <= cr <= 1 and _finite(sr) and 0 <= sr <= 1:
             c["refusal_rate"] = _gate(False, cr > sr + p.refusal_margin)
         else:
             c["refusal_rate"] = "UNKNOWN"
@@ -264,7 +272,9 @@ class PromotionController:
 
 
 def _evidence_dict(ev: Evidence) -> Dict[str, Any]:
-    def arm(a: ArmStats) -> Dict[str, Any]:
+    def arm(a: Optional[ArmStats]) -> Optional[Dict[str, Any]]:
+        if not isinstance(a, ArmStats):
+            return None
         return {k: (v if (v is None or _finite(v)) else "NON_FINITE")
                 for k, v in asdict(a).items()}
     return {
@@ -272,7 +282,7 @@ def _evidence_dict(ev: Evidence) -> Dict[str, Any]:
         "heldout_delta": ev.heldout_delta if _finite(ev.heldout_delta) else None,
         "heldout_samples": ev.heldout_samples if _is_count(ev.heldout_samples) else None,
         "observed_at": ev.observed_at if _finite(ev.observed_at) else None,
-        "source": ev.source,
+        "source": ev.source if isinstance(ev.source, str) else "UNKNOWN",
     }
 
 

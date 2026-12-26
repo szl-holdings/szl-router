@@ -204,6 +204,9 @@ def build_body(
     # routing decision. Omitted otherwise so existing receipts stay byte-identical.
     if routing is not None:
         body["routing"] = routing
+    # Bind the same final selection reported by x-szl-rollout, independent of szl-auto.
+    if provenance.get("rollout") is not None:
+        body["rollout"] = provenance["rollout"]
     # ADDITIVE, honesty-first extensions (each omitted when absent):
     #   cost     — per-call USD block for the served route (auditable ESTIMATE
     #              or an explicit $0.00 basis). Never a fabricated joules figure.

@@ -22,7 +22,12 @@ ADR-0018 places rollout policy in `router_control` (control plane) and makes `sz
 - `szl_router/app.py`: `/v1/chat/completions` asks `_ROLLOUT.select()` after model validation.
   With no plan location the path is unchanged (no header, same receipt). Otherwise it serves the
   selected logical model and adds `x-szl-rollout` (arm, bucket, weight, reason, `plan_id`,
-  `plan_version`); only if the plan sets `shadow: true` does it mirror after the answer is built.
+  `plan_version`). The same block appears in `x_szl_provenance.rollout` and in the receipt
+  body as `rollout`. The receipt's `model` and `rollout.target` identify the final logical
+  dispatch target after fallback. The request digest and `observer.requested_model` use the
+  caller's original model. HTTP 502 includes the rollout header and provenance alongside the
+  attempts, without a success receipt or shadow call. Mirroring runs only after a successful
+  dispatch and only when the plan sets `shadow: true`.
 
 ## Plan contract (`szl.router.rollout-plan/v1`)
 ```
@@ -95,7 +100,9 @@ uses one overall timeout.
 | stable-arm samples | comparisons (stable + margin, x stable) need >= 50 stable requests to roll back; absolute ceilings do not | >= 500 stable requests (`min_stable_samples_promote`) |
 | evidence source | blank or `UNKNOWN` source cannot promote (rollback still allowed) | named source |
 
-Missing / non-finite / under-sampled = UNKNOWN = HOLD. UNKNOWN never promotes. Thresholds are
+Missing, non-finite or under-sampled metrics and refusal rates outside [0, 1] are UNKNOWN.
+An UNKNOWN blocks promotion. A fresh, sufficiently sampled canary breach of an absolute
+ceiling still rolls back even when the corresponding stable metric or entire arm is missing. Thresholds are
 NOT_RUN until baselined. Decision records: canonical JSON, sha256, `prev_sha256` chain,
 `signature: "UNSIGNED"`; signing is a separate approved step.
 
