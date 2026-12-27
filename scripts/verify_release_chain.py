@@ -8,6 +8,10 @@ TARGET = "SZLHOLDINGS/llm-router-live"
 REPO = "szl-holdings/szl-router"
 
 
+def _valid_revision(value):
+    return isinstance(value, str) and value != "0" * 40 and re.fullmatch("[0-9a-f]{40}", value) is not None
+
+
 def verify(source, upload, convergence, parity):
     pub = upload["published_revision"]
     obs = convergence["observation"]
@@ -17,13 +21,13 @@ def verify(source, upload, convergence, parity):
         upload["observed_revision"], obs["publication_revision"], obs["runtime_revision"],
         release["revision"], parity["deployment"]["runtime_revision"], live["attested_hf_revision"],
     )
-    if not re.fullmatch("[0-9a-f]{40}", pub) or any(r != pub for r in identities):
+    if not _valid_revision(pub) or any(r != pub for r in identities):
         raise ValueError("Hub upload, convergence, parity and attestation must share a revision")
     revisions = (
         upload["source_revision"], parity["source"]["revision"],
         parity["source"]["checkout_revision"], live["attested_source_revision"],
     )
-    if not re.fullmatch("[0-9a-f]{40}", source) or any(r != source for r in revisions):
+    if not _valid_revision(source) or any(r != source for r in revisions):
         raise ValueError("Source changed during publication")
     if not (
         upload["schema"] == "szl.router-flagship-publication/v1"

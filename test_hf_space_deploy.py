@@ -172,6 +172,21 @@ class ClosedOutputTests(unittest.TestCase):
         api.update_repo_settings.assert_called_once()
         api.restart_space.assert_not_called()
 
+    def test_unknown_visibility_prevents_restart(self):
+        from unittest.mock import Mock
+
+        api = Mock()
+        api.repo_info.return_value = SimpleNamespace(sha="c" * 40, private=None)
+        with self.assertRaisesRegex(SystemExit, "visibility"):
+            deploy._restore_public_visibility(api, "SZLHOLDINGS/llm-router-live", "c" * 40)
+
+    def test_placeholder_provider_revisions_are_rejected(self):
+        with self.assertRaises(SystemExit):
+            deploy._source_binding("szl-holdings/szl-router", "0" * 40)
+        for value in ("0" * 40, 10**39):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                deploy._exact_revision(value, field="Provider revision")
+
     def test_main_rejects_dirty_source_before_provider_construction(self):
         from unittest.mock import Mock
 

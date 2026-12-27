@@ -24,6 +24,19 @@ class ReleaseChainTests(unittest.TestCase):
         result = verify(self.sha, self.upload, self.wait, self.parity)
         self.assertEqual(result["published_revision"], "b" * 40)
 
+    def test_coherent_null_revisions_are_not_commits(self):
+        empty = "0" * 40
+        for source, pub in ((empty, "b" * 40), (self.sha, empty)):
+            with self.subTest(source=source, pub=pub):
+                self.upload.update(source_revision=source, published_revision=pub, observed_revision=pub)
+                self.wait["observation"].update(publication_revision=pub, runtime_revision=pub)
+                self.parity["source"].update(revision=source, checkout_revision=source)
+                self.parity["publication"]["revision"] = pub
+                self.parity["deployment"]["runtime_revision"] = pub
+                self.parity["runtime"].update(attested_hf_revision=pub, attested_source_revision=source)
+                with self.assertRaises(ValueError):
+                    verify(source, self.upload, self.wait, self.parity)
+
     def test_same_bytes_different_commit(self):
         self.upload.update(published_revision="c" * 40, observed_revision="c" * 40)
         with self.assertRaises(ValueError):

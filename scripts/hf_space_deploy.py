@@ -229,7 +229,7 @@ def _source_binding(repository: str, revision: str) -> dict[str, object]:
     revision = revision.strip().lower()
     if not _REPO_ID.fullmatch(repository):
         sys.exit("Source repository must be an owner/name identifier.")
-    if not _SHA.fullmatch(revision):
+    if not _SHA.fullmatch(revision) or revision == "0" * 40:
         sys.exit("Source revision must be an exact 40-character Git SHA.")
     return {
         "schema": "szl.source-binding/v1",
@@ -244,8 +244,8 @@ def _source_binding(repository: str, revision: str) -> dict[str, object]:
 
 
 def _exact_revision(value: Any, *, field: str) -> str:
-    revision = str(value or "").strip().lower()
-    if not _SHA.fullmatch(revision):
+    revision = value.strip().lower() if isinstance(value, str) else ""
+    if not _SHA.fullmatch(revision) or revision == "0" * 40:
         sys.exit(f"{field} is not an exact immutable revision.")
     return revision
 
@@ -270,8 +270,8 @@ def _restore_public_visibility(api: Any, repo_id: str, published_revision: str) 
     info = api.repo_info(repo_id=repo_id, repo_type="space")
     if _exact_revision(getattr(info, "sha", ""), field="Visibility revision") != published_revision:
         sys.exit("Space changed during visibility readback. Refusing restart.")
-    if bool(getattr(info, "private", True)):
-        sys.exit("Provider readback still reports the router Space as private.")
+    if getattr(info, "private", None) is not False:
+        sys.exit("Provider readback did not confirm public visibility. Refusing restart.")
     return method
 
 
@@ -384,8 +384,8 @@ def main() -> None:
             "Provider revision changed during restoration: "
             f"published={published_revision}, observed={observed_revision}."
         )
-    if bool(getattr(after, "private", True)):
-        sys.exit("Post-restoration provider readback reports private=true.")
+    if getattr(after, "private", None) is not False:
+        sys.exit("Post-restoration readback did not confirm public visibility.")
 
     print(
         json.dumps(
