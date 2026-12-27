@@ -10,7 +10,8 @@ Publication order is deliberate:
 
 1. confirm the existing Space still matches the observed immutable parent,
    refusing any provider-only files before upload;
-2. upload the exact ``space/`` subtree plus ``SOURCE_BINDING.json``;
+2. upload the exact ``space/`` subtree plus ``SOURCE_BINDING.json`` and read back
+   the complete tree and every file at the returned immutable revision;
 3. restore the existing Space to public visibility;
 4. restart the Docker Space so the new immutable revision is served; and
 5. verify public visibility and exact provider revision before returning.
@@ -27,7 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -250,6 +251,41 @@ def _exact_revision(value: Any, *, field: str) -> str:
     return revision
 
 
+def _require_uploaded_head(api: Any, repo_id: str, revision: str) -> None:
+    current = api.repo_info(repo_id=repo_id, repo_type="space")
+    if _exact_revision(getattr(current, "sha", ""), field="Uploaded revision") != revision:
+        sys.exit("Space changed between upload and restoration.")
+
+
+def _verify_uploaded_release(api: Any, repo_id: str, revision: str, expected: dict[str, bytes]) -> None:
+    """Verify the authenticated, immutable Hub tree before making it public."""
+    from huggingface_hub import RepoFile, RepoFolder
+
+    target = {"repo_id": repo_id, "repo_type": "space", "revision": revision}
+    files = set(expected)
+    directories = {str(parent) for name in files for parent in PurePosixPath(name).parents}
+    directories.discard(".")
+    for entry in api.list_repo_tree(**target, recursive=True):
+        if isinstance(entry, RepoFile) and entry.path in files:
+            if entry.size != len(expected[entry.path]):
+                raise PublicationSourceError("PUBLICATION_BYTE_DRIFT", f"Uploaded size differs for {entry.path}.")
+            files.remove(entry.path)
+        elif isinstance(entry, RepoFolder) and entry.path in directories:
+            directories.remove(entry.path)
+        else:
+            raise PublicationSourceError("PUBLICATION_OUTPUT_SET_MISMATCH", "Unexpected or repeated Hub tree entry.")
+    if files or directories:
+        raise PublicationSourceError("PUBLICATION_OUTPUT_SET_MISMATCH", "Uploaded tree is missing required entries.")
+
+    # An empty per-run cache cannot supply stale bytes from an older observation.
+    with tempfile.TemporaryDirectory(prefix="router-upload-readback-") as cache:
+        for name, body in expected.items():
+            path = api.hf_hub_download(**target, filename=name, cache_dir=cache)
+            with Path(path).open("rb") as uploaded:
+                if uploaded.read(len(body) + 1) != body:
+                    raise PublicationSourceError("PUBLICATION_BYTE_DRIFT", f"Uploaded bytes differ for {name}.")
+
+
 def _restore_public_visibility(api: Any, repo_id: str, published_revision: str) -> str:
     """Set only the existing Space's visibility; never create or rename it."""
 
@@ -368,9 +404,9 @@ def main() -> None:
         field="Published Space revision",
     )
     # Do not change visibility or restart a different revision after a competing write.
-    current = api.repo_info(repo_id=repo_id, repo_type="space")
-    if _exact_revision(getattr(current, "sha", ""), field="Uploaded revision") != published_revision:
-        sys.exit("Space changed between upload and restoration.")
+    _require_uploaded_head(api, repo_id, published_revision)
+    _verify_uploaded_release(api, repo_id, published_revision, expected)
+    _require_uploaded_head(api, repo_id, published_revision)
     visibility_method = _restore_public_visibility(api, repo_id, published_revision)
     _restart_existing_space(api, repo_id)
 
@@ -397,6 +433,7 @@ def main() -> None:
                 "parent_revision": parent_revision,
                 "published_revision": published_revision,
                 "observed_revision": observed_revision,
+                "verified_files": len(expected),
                 "private": False,
                 "visibility_method": visibility_method,
                 "restart_requested": True,

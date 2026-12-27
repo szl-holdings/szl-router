@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import patch
 
 from scripts import hf_space_deploy as deploy
@@ -22,6 +23,15 @@ def commit_fixture(root: Path) -> str:
     for command in commands:
         subprocess.run(["git", "-C", str(root), *command], check=True, capture_output=True)
     return subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+
+
+class ProviderFile(NamedTuple):
+    path: str
+    size: int
+
+
+class ProviderFolder(NamedTuple):
+    path: str
 
 
 class ClosedOutputTests(unittest.TestCase):
@@ -70,12 +80,70 @@ class ClosedOutputTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(b"value = 1\n", (self.root / "one/server.py").read_bytes())
 
+    def mock_uploaded_revision(self, api, mutation=None):
+        expected = {**self.snapshot(), deploy.SOURCE_BINDING_FILENAME: deploy._binding_bytes(self.binding)}
+        remote = dict(expected)
+        if mutation == "missing":
+            del remote["server.py"]
+        elif mutation == "extra":
+            remote["provider.txt"] = b"untracked"
+        elif mutation in {"server.py", deploy.SOURCE_BINDING_FILENAME}:
+            remote[mutation] = b"x" * len(remote[mutation])
+        entries = [ProviderFile(name, len(body)) for name, body in remote.items()]
+        if mutation == "duplicate":
+            entries.append(entries[0])
+        if mutation == "directory":
+            entries.append(ProviderFolder("extra"))
+        target = {"repo_id": "SZLHOLDINGS/llm-router-live", "repo_type": "space", "revision": "c" * 40}
+
+        def tree(**kwargs):
+            self.assertEqual({**target, "recursive": True}, kwargs)
+            return entries
+
+        def download(*, filename, cache_dir, **kwargs):
+            self.assertEqual(target, kwargs)
+            if mutation == "denied":
+                raise PermissionError("read denied")
+            path = Path(cache_dir) / filename
+            path.write_bytes(remote[filename])
+            return str(path)
+
+        api.list_repo_tree.side_effect = tree
+        api.hf_hub_download.side_effect = download
+
+    def test_unverified_upload_prevents_visibility_and_restart(self):
+        from unittest.mock import Mock
+
+        for mutation in ("missing", "extra", "directory", "duplicate", "server.py",
+                         deploy.SOURCE_BINDING_FILENAME, "denied", "head moved"):
+            with self.subTest(mutation=mutation):
+                api = Mock()
+                self.mock_uploaded_revision(api, mutation)
+                api.repo_info.side_effect = [SimpleNamespace(sha=sha * 40) for sha in ("b", "c", "d")]
+                api.list_repo_files.return_value = ["server.py", "README.md"]
+                api.upload_folder.return_value = SimpleNamespace(oid="c" * 40)
+                hub = SimpleNamespace(HfApi=Mock(return_value=api), RepoFile=ProviderFile, RepoFolder=ProviderFolder)
+                argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                        "--expected-parent", "b" * 40, "--source-revision", self.revision,
+                        "--source-repository", "szl-holdings/szl-router"]
+                if mutation == "denied":
+                    failure = self.assertRaisesRegex(PermissionError, "read denied")
+                elif mutation == "head moved":
+                    failure = self.assertRaisesRegex(SystemExit, "between upload")
+                else:
+                    failure = self.assertRaises(deploy.PublicationSourceError)
+                with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sys, "argv", argv), failure:
+                    deploy.main()
+                api.update_repo_settings.assert_not_called()
+                api.restart_space.assert_not_called()
+
     def test_main_publishes_only_closed_set_with_parent_cas_and_readback(self):
         from unittest.mock import Mock
 
         api = Mock()
         api.repo_info.side_effect = [
             SimpleNamespace(sha="b" * 40),
+            SimpleNamespace(sha="c" * 40),
             SimpleNamespace(sha="c" * 40),
             SimpleNamespace(sha="c" * 40, private=False),
             SimpleNamespace(sha="c" * 40, private=False),
@@ -89,12 +157,13 @@ class ClosedOutputTests(unittest.TestCase):
             expected["SOURCE_BINDING.json"] = (json.dumps(self.binding, indent=2, sort_keys=True) + "\n").encode()
             deploy._validate_release_tree(release, expected)
             return SimpleNamespace(oid="c" * 40)
+        self.mock_uploaded_revision(api)
         api.upload_folder.side_effect = upload
         factory = Mock(return_value=api)
         argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
                 "--expected-parent", "b" * 40,
                 "--source-repository", "szl-holdings/szl-router", "--source-revision", self.revision]
-        with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(HfApi=factory)}), \
+        with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(HfApi=factory, RepoFile=ProviderFile, RepoFolder=ProviderFolder)}), \
                 patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as output:
             deploy.main()
         api.list_repo_files.assert_called_once_with(
@@ -106,6 +175,8 @@ class ClosedOutputTests(unittest.TestCase):
             repo_id="SZLHOLDINGS/llm-router-live", repo_type="space", private=False
         )
         receipt = json.loads(output.getvalue())
+        self.assertEqual(3, receipt["verified_files"])
+        self.assertEqual(3, api.hf_hub_download.call_count)
         self.assertEqual("c" * 40, receipt["observed_revision"])
         self.assertEqual(self.revision, receipt["source_revision"])
         self.assertFalse(receipt["space_created"])
@@ -158,10 +229,11 @@ class ClosedOutputTests(unittest.TestCase):
 
         api = Mock()
         api.repo_info.side_effect = [SimpleNamespace(sha="b" * 40), SimpleNamespace(sha="c" * 40),
-                                     SimpleNamespace(sha="d" * 40, private=False)]
+                                     SimpleNamespace(sha="c" * 40), SimpleNamespace(sha="d" * 40, private=False)]
         api.list_repo_files.return_value = ["README.md"]
         api.upload_folder.return_value = SimpleNamespace(oid="c" * 40)
-        hub = SimpleNamespace(HfApi=Mock(return_value=api))
+        self.mock_uploaded_revision(api)
+        hub = SimpleNamespace(HfApi=Mock(return_value=api), RepoFile=ProviderFile, RepoFolder=ProviderFolder)
         argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
                 "--expected-parent", "b" * 40, "--source-revision", self.revision,
                 "--source-repository", "szl-holdings/szl-router"]
