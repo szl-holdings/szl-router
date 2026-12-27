@@ -250,7 +250,7 @@ def _exact_revision(value: Any, *, field: str) -> str:
     return revision
 
 
-def _restore_public_visibility(api: Any, repo_id: str) -> str:
+def _restore_public_visibility(api: Any, repo_id: str, published_revision: str) -> str:
     """Set only the existing Space's visibility; never create or rename it."""
 
     update_settings = getattr(api, "update_repo_settings", None)
@@ -268,6 +268,8 @@ def _restore_public_visibility(api: Any, repo_id: str) -> str:
         method = "update_repo_visibility"
 
     info = api.repo_info(repo_id=repo_id, repo_type="space")
+    if _exact_revision(getattr(info, "sha", ""), field="Visibility revision") != published_revision:
+        sys.exit("Space changed during visibility readback. Refusing restart.")
     if bool(getattr(info, "private", True)):
         sys.exit("Provider readback still reports the router Space as private.")
     return method
@@ -369,7 +371,7 @@ def main() -> None:
     current = api.repo_info(repo_id=repo_id, repo_type="space")
     if _exact_revision(getattr(current, "sha", ""), field="Uploaded revision") != published_revision:
         sys.exit("Space changed between upload and restoration.")
-    visibility_method = _restore_public_visibility(api, repo_id)
+    visibility_method = _restore_public_visibility(api, repo_id, published_revision)
     _restart_existing_space(api, repo_id)
 
     after = api.repo_info(repo_id=repo_id, repo_type="space")

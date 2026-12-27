@@ -64,7 +64,7 @@ jobs:
               compile(Path(filename).read_bytes(), filename, "exec")
           PY
           python -m unittest discover -s space/tests -p 'test_*.py'
-          python -m unittest test_hf_runtime_convergence test_hf_space_deploy test_hf_space_drift_check
+          python -m unittest test_hf_runtime_convergence test_hf_space_deploy test_hf_space_drift_check test_release_chain
           git diff --check
 
       - name: Install exact Hub client
@@ -156,6 +156,12 @@ jobs:
             --poll-interval-seconds 10 \
             --request-timeout-seconds 15
 
+      - name: Bind upload to convergence, parity and live attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/verify_release_chain.py "$GITHUB_SHA" > hf-release-chain.json
+
       - name: Preserve immutable flagship publication evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -166,5 +172,6 @@ jobs:
             router-flagship-publication.json
             hf-runtime-convergence.json
             hf-space-parity-evidence.json
+            hf-release-chain.json
           if-no-files-found: warn
           retention-days: 90

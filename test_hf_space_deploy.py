@@ -153,6 +153,25 @@ class ClosedOutputTests(unittest.TestCase):
         api.update_repo_settings.assert_not_called()
         api.restart_space.assert_not_called()
 
+    def test_competing_visibility_write_prevents_restart(self):
+        from unittest.mock import Mock
+
+        api = Mock()
+        api.repo_info.side_effect = [SimpleNamespace(sha="b" * 40), SimpleNamespace(sha="c" * 40),
+                                     SimpleNamespace(sha="d" * 40, private=False)]
+        api.list_repo_files.return_value = ["README.md"]
+        api.upload_folder.return_value = SimpleNamespace(oid="c" * 40)
+        hub = SimpleNamespace(HfApi=Mock(return_value=api))
+        argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                "--expected-parent", "b" * 40, "--source-revision", self.revision,
+                "--source-repository", "szl-holdings/szl-router"]
+        with patch.dict(sys.modules, {"huggingface_hub": hub}), patch.object(sys, "argv", argv):
+            with self.assertRaisesRegex(SystemExit, "during visibility"):
+                deploy.main()
+        api.upload_folder.assert_called_once()
+        api.update_repo_settings.assert_called_once()
+        api.restart_space.assert_not_called()
+
     def test_main_rejects_dirty_source_before_provider_construction(self):
         from unittest.mock import Mock
 
