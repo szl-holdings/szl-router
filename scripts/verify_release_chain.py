@@ -4,6 +4,11 @@ import re
 import sys
 from pathlib import Path
 
+if __package__:
+    from .verify_hf_release_evidence import validate_publication_files
+else:
+    from verify_hf_release_evidence import validate_publication_files
+
 TARGET = "SZLHOLDINGS/llm-router-live"
 REPO = "szl-holdings/szl-router"
 
@@ -41,6 +46,16 @@ def verify(source, upload, convergence, parity):
         and live["readiness_http_status"] == 200
     ):
         raise ValueError("Publication receipt target or status mismatch")
+    if upload.get("restart_requested") is not True:
+        raise ValueError("Publisher must confirm it requested a restart")
+    validate_publication_files(release)
+    # The parity file list covers source blobs. Its total also includes the
+    # generated binding, whose exact bytes the producer verifies separately.
+    verified = upload.get("verified_files")
+    if (type(verified) is not int or verified != release["expected_files"] or release["files_checked"] < 1
+            or release.get("source_binding_state") != "ALIGNED" or release.get("bytes_state") != "ALIGNED"
+            or release.get("output_set_state") != "EXACT"):
+        raise ValueError("Publisher and parity must verify the same complete Space release")
     return {"source_revision": source, "published_revision": pub, "repo_id": TARGET,
             "schema": "szl.router-release-chain/v1", "verdict": "ACCEPTED"}
 
