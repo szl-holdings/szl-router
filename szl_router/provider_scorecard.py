@@ -14,10 +14,11 @@ attempts arrive as plain data, keys are never read. Pure stdlib; no network.
 from __future__ import annotations
 
 import math
+import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 # An attempt record: (provider, model, ok, latency_s, ts_epoch_s).
-Attempt = Tuple[str, str, bool, float, float]
+Attempt = Tuple[str, str, bool, Optional[float], float]
 
 _CARD_KEYS = frozenset({
     "provider", "model", "samples", "successes", "failures",
@@ -50,8 +51,34 @@ def _quantile(sorted_values: Sequence[float], q: float) -> float:
     return sorted_values[idx]
 
 
+def _valid_seconds(value: Any) -> bool:
+    # The comparison also handles integers too large to convert to float.
+    return type(value) in (int, float) and 0 <= value <= sys.float_info.max
+
+
+def _budget_card(group: Sequence[Attempt], budget_s: float) -> Dict[str, Any]:
+    met = 0
+    unknown = 0
+    for _, _, ok, latency, _ in group:
+        if ok:
+            if not _valid_seconds(latency):
+                unknown += 1
+            elif latency <= budget_s:
+                met += 1
+    n = len(group)
+    return {
+        "attempts": n,
+        "successes_within_budget": met,
+        "successes_without_valid_latency": unknown,
+        "confirmed_share": met / n,
+        "possible_share": (met + unknown) / n,
+        # Preserve the exact zero boundary despite Wilson roundoff.
+        "confirmed_share_wilson95_lower": wilson_lower(met, n) if met else 0.0,
+    }
+
+
 def scorecard(attempts: Sequence[Attempt], *, window_s: Optional[float] = None,
-              min_samples: int = 30) -> Dict[str, Any]:
+              min_samples: int = 30, latency_budget_s: Optional[float] = None) -> Dict[str, Any]:
     """Per-(provider, model) statistics over recorded attempts.
 
     window_s: recency window measured PER CARD against that card's own
@@ -65,14 +92,30 @@ def scorecard(attempts: Sequence[Attempt], *, window_s: Optional[float] = None,
         insufficient evidence. This flag is INFORMATION ABOUT THE CARD,
         never a qualification.
 
-    Output keys are pinned by test: this structure must never grow a
+    latency_budget_s: if supplied, report the share of retained attempts
+        that both succeeded and finished within this many seconds, inclusive.
+        Successful attempts without usable timing only enter the possible share.
+
+    Card keys are pinned by test: this structure must never grow a
     "qualified" or "armed" field. Adding one is a doctrine violation.
     """
     if window_s is not None and window_s < 0:
         raise ValueError("window_s must be None, 0, or positive")
 
+    if latency_budget_s is not None and not _valid_seconds(latency_budget_s):
+        raise ValueError("latency_budget_s must be a finite nonnegative number")
+
     grouped: Dict[Tuple[str, str], List[Attempt]] = {}
     for r in attempts:
+        if latency_budget_s is not None:
+            if type(r[2]) is not bool:
+                raise ValueError("attempt success must be a boolean")
+            latency = r[3]
+            if latency is not None and (
+                type(latency) not in (int, float)
+                or (type(latency) is int and abs(latency) > sys.float_info.max)
+            ):
+                raise ValueError("attempt latency must be a float-compatible number or None")
         grouped.setdefault((r[0], r[1]), []).append(r)
 
     if window_s is not None:
@@ -91,6 +134,7 @@ def scorecard(attempts: Sequence[Attempt], *, window_s: Optional[float] = None,
         grouped = kept
 
     cards = {}
+    budget_cards = {}
     for (provider, model), group in sorted(grouped.items()):
         samples = len(group)
         successes = sum(1 for r in group if r[2])
@@ -118,8 +162,10 @@ def scorecard(attempts: Sequence[Attempt], *, window_s: Optional[float] = None,
             # (provider, model) groups must never silently overwrite a card.
             raise ValueError("scorecard key collision between groups: %r" % key)
         cards[key] = card
+        if latency_budget_s is not None:
+            budget_cards[key] = _budget_card(group, latency_budget_s)
 
-    return {
+    output = {
         "schema": "szl.router.scorecard/v1",
         "window_s": window_s,
         "min_samples": min_samples,
@@ -127,3 +173,6 @@ def scorecard(attempts: Sequence[Attempt], *, window_s: Optional[float] = None,
         "note": "direct statistics; disclosure-only; consumes nothing, ranks "
                 "nothing, qualifies nothing",
     }
+    if latency_budget_s is not None:
+        output["latency_budget"] = {"seconds": latency_budget_s, "cards": budget_cards}
+    return output

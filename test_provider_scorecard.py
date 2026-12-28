@@ -33,6 +33,50 @@ class ScorecardStatsTests(unittest.TestCase):
         self.assertAlmostEqual(card["latency_p95_s"], 5.00, places=9)
         self.assertTrue(card["evidence_sufficient"])
 
+    def test_budget_counts_joint_success_and_bounds_unknown_latency(self):
+        rows = [
+            att("p", "m", True, 1.0, 1),         # exact boundary
+            att("p", "m", True, 1.01, 2),
+            att("p", "m", False, 0.01, 3),       # fast failure
+            att("p", "m", False, None, 4),
+            att("p", "m", True, None, 5),
+            att("p", "m", True, -1.0, 6),
+            att("p", "m", True, float("nan"), 7),
+            att("p", "m", True, float("inf"), 8),
+        ]
+        ordinary = sc.scorecard(rows)
+        self.assertNotIn("latency_budget", ordinary)
+        result = sc.scorecard(rows, latency_budget_s=1)
+        budget = result.pop("latency_budget")
+        self.assertEqual(result, ordinary)
+        self.assertEqual(budget, {"seconds": 1, "cards": {"p:m": {
+            "attempts": 8, "successes_within_budget": 1,
+            "successes_without_valid_latency": 4,
+            "confirmed_share": 1 / 8, "possible_share": 5 / 8,
+            "confirmed_share_wilson95_lower": sc.wilson_lower(1, 8),
+        }}})
+
+    def test_budget_requires_a_finite_nonnegative_number(self):
+        for invalid in (False, True, -1, "0.1", float("nan"), float("inf"), 10 ** 500):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                sc.scorecard([], latency_budget_s=invalid)
+        self.assertEqual(sc.scorecard([], latency_budget_s=0)["latency_budget"],
+                         {"seconds": 0, "cards": {}})
+
+    def test_budget_refuses_malformed_direct_attempts(self):
+        for ok, latency in [(1, 0.1), (True, True), (True, "0.1"),
+                            (False, "bad"), (True, 10 ** 1000), (False, -(10 ** 1000))]:
+            with self.subTest(ok=ok, latency=latency), self.assertRaises(ValueError):
+                sc.scorecard([att("p", "m", ok, latency, 0)], latency_budget_s=1)
+
+    def test_budget_zero_and_zero_attainment_are_exact(self):
+        rows = [att("p", "slow", True, 0.1, i) for i in range(11)]
+        rows.append(att("q", "fast", True, 0, 1))
+        cards = sc.scorecard(rows, latency_budget_s=0)["latency_budget"]["cards"]
+        self.assertEqual(cards["p:slow"]["confirmed_share_wilson95_lower"], 0)
+        self.assertEqual(cards["p:slow"]["possible_share"], 0)
+        self.assertEqual(cards["q:fast"]["confirmed_share"], 1)
+
     def test_window_filters_stale_evidence(self):
         rows = [
             att("p", "m", True, 0.10, 0.0),    # stale

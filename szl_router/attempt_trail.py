@@ -196,6 +196,7 @@ def scorecard_from_trail(
     *,
     window_s: Optional[float] = None,
     min_samples: int = 30,
+    latency_budget_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Score the trail through provider_scorecard; never invent records."""
     payload = read(trail_path)
@@ -204,7 +205,7 @@ def scorecard_from_trail(
     from szl_router import provider_scorecard  # lazy: no import cycle
 
     output = dict(provider_scorecard.scorecard(
-        attempts, window_s=window_s, min_samples=min_samples))
+        attempts, window_s=window_s, min_samples=min_samples, latency_budget_s=latency_budget_s))
     disclosure = payload["disclosure"]
     output["trail"] = {
         "lines": disclosure["lines"],

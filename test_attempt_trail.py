@@ -226,6 +226,26 @@ class AttemptTrailTests(unittest.TestCase):
             [1, 2],
         )
 
+    def test_budget_uses_each_cards_window_and_retains_corrupt_count(self):
+        for args in [("a", "m", False, 0.01, 9), ("a", "m", True, None, 10),
+                     ("a", "m", True, -1.0, 10), ("a", "m", True, 0.20, 10),
+                     ("b", "m", False, None, 4), ("b", "m", True, 0.30, 4)]:
+            attempt_trail.record(self.trail_path, *args)
+        with open(self.trail_path, "a", encoding="utf-8") as handle:
+            handle.write("invalid JSON\n")
+
+        result = attempt_trail.scorecard_from_trail(
+            self.trail_path, window_s=0, latency_budget_s=0.20)
+        self.assertEqual(result["trail"], {"lines": 7, "kept": 6, "corrupt": 1})
+        cards = result["latency_budget"]["cards"]
+        self.assertEqual(cards["a:m"]["attempts"], 3)
+        self.assertEqual(cards["a:m"]["successes_within_budget"], 1)
+        self.assertEqual(cards["a:m"]["successes_without_valid_latency"], 2)
+        self.assertEqual(cards["a:m"]["confirmed_share"], 1 / 3)
+        self.assertEqual(cards["a:m"]["possible_share"], 1)
+        self.assertEqual(cards["b:m"]["attempts"], 2)
+        self.assertEqual(cards["b:m"]["possible_share"], 0)
+
     def test_scorecard_from_trail_empty(self):
         result = attempt_trail.scorecard_from_trail(self.trail_path)
         self.assertEqual(result["cards"], {})
