@@ -373,6 +373,21 @@ and HF revision before acceptance. `PAUSED`, build/start/stop/error or unknown
 stages, stale revisions, missing token or endpoint configuration, malformed provider
 data, redirects, auth/error pages, and non-200 readiness all fail closed.
 
+To check the publisher's effective Hugging Face credential without starting a release,
+dispatch the following read-only check from an authorized GitHub session:
+
+```sh
+gh api --method POST repos/szl-holdings/szl-router/dispatches \
+  -f event_type=router-flagship-credential-check
+```
+
+The **Check Router flagship Hub credential** workflow runs from default-branch code
+in the publisher's `production` environment. Its `router-hub-access.json` artifact
+records the time and the Hub's read and content-write permission results for this
+Space. A 401 or 403 records a denial. Missing configuration, an unavailable target
+and inconclusive provider responses fail the check. Only a protected publication
+can establish subsequent visibility, restart and live parity.
+
 Each run preserves `hf-space-parity-evidence.json` as a workflow artifact. Its
 `source`, `publication`, `deployment`, and `runtime` sections are separate:
 source checkout, published bytes, provider stage, and a live readiness witness are

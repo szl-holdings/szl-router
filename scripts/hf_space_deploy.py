@@ -377,6 +377,8 @@ def main() -> None:
     if parent_revision != expected_parent:
         sys.exit("Space changed since bootstrap. Review the new revision before publishing.")
 
+    api.auth_check(repo_id=repo_id, repo_type="space", write=True)
+
     with tempfile.TemporaryDirectory(prefix="szl-router-space-") as temporary:
         release_dir = Path(temporary) / "space"
         expected = _stage_release(release_dir, snapshot, binding)

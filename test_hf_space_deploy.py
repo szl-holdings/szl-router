@@ -11,6 +11,7 @@ from typing import NamedTuple
 from unittest.mock import patch
 
 from scripts import hf_space_deploy as deploy
+from scripts.check_flagship_hub_access import check_access
 
 
 def commit_fixture(root: Path) -> str:
@@ -206,6 +207,22 @@ class ClosedOutputTests(unittest.TestCase):
                 api.update_repo_settings.assert_not_called()
                 api.restart_space.assert_not_called()
 
+    def test_content_permission_denial_prevents_upload_and_restoration(self):
+        from unittest.mock import Mock
+
+        api = Mock()
+        api.repo_info.return_value = SimpleNamespace(sha="b" * 40)
+        api.auth_check.side_effect = PermissionError("write denied")
+        argv = ["publisher", "--space-dir", str(self.space), "--token", "test-only",
+                "--expected-parent", "b" * 40, "--source-revision", self.revision]
+        with patch.dict(sys.modules, {"huggingface_hub": SimpleNamespace(HfApi=lambda **kw: api)}), \
+                patch.object(sys, "argv", argv), self.assertRaises(PermissionError):
+            deploy.main()
+        api.auth_check.assert_called_once_with(repo_id="SZLHOLDINGS/llm-router-live", repo_type="space", write=True)
+        api.upload_folder.assert_not_called()
+        api.update_repo_settings.assert_not_called()
+        api.restart_space.assert_not_called()
+
     def test_competing_post_upload_write_prevents_restore_and_restart(self):
         from unittest.mock import Mock
 
@@ -357,6 +374,46 @@ class ClosedOutputTests(unittest.TestCase):
                 deploy._validate_release_tree(release, expected)
             self.assertEqual("PUBLICATION_OUTPUT_UNSAFE", caught.exception.code)
             link.unlink()
+
+
+class CredentialObservationTests(unittest.TestCase):
+    def test_workflow_uses_default_branch_dispatch_and_only_runs_the_observer_with_the_secret(self):
+        workflow = (Path(__file__).parent / ".github/workflows/hf-flagship-credential-check.yml").read_text()
+        self.assertIn("repository_dispatch:", workflow)
+        self.assertIn("types: [router-flagship-credential-check]", workflow)
+        self.assertNotIn("workflow_dispatch:", workflow)
+        self.assertNotIn("pull_request", workflow)
+        self.assertNotIn("client_payload", workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("environment: production", workflow)
+        self.assertIn("ref: ${{ github.sha }}", workflow)
+        self.assertEqual(workflow.count("secrets.HF_TOKEN"), 1)
+        self.assertIn("python -B scripts/check_flagship_hub_access.py", workflow)
+        self.assertNotIn("hf_space_deploy.py", workflow)
+        self.assertNotIn("hf_space_bootstrap.py", workflow)
+
+    def test_wrong_or_missing_authority_cannot_produce_an_allowed_receipt(self):
+        from unittest.mock import Mock, call
+
+        self.assertEqual(check_access(None)["status"], "CREDENTIAL_MISSING")
+        for at, code, status in [(0, 401, "DENIED"), (1, 403, "DENIED"), (1, 404, "UNVERIFIED"),
+                                  (1, 429, "UNVERIFIED"), (0, None, "UNVERIFIED"), (2, None, "CONTENT_WRITE_ALLOWED")]:
+            with self.subTest(at=at, code=code):
+                api = Mock(spec=["auth_check"])
+                error = RuntimeError("private provider detail")
+                error.response = SimpleNamespace(status_code=code)
+                api.auth_check.side_effect = [None]*at + [error]
+                receipt = check_access(api)
+                self.assertEqual(receipt["status"], status)
+                self.assertNotIn("private provider detail", json.dumps(receipt))
+                self.assertEqual(receipt["http_status"], code)
+                if at == 0:
+                    self.assertEqual(receipt["content_write"], "NOT_CHECKED")
+                else:
+                    self.assertEqual(receipt["read"], "ALLOWED")
+                target = {"repo_id": "SZLHOLDINGS/llm-router-live", "repo_type": "space"}
+                self.assertEqual(api.mock_calls, [call.auth_check(**target, write=value)
+                                                  for value in (False, True)[:min(at+1, 2)]])
 
 
 class DeployAdmissionTests(unittest.TestCase):
