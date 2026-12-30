@@ -20,6 +20,7 @@ loudly: failure is disclosed, never invented.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -153,7 +154,7 @@ def record(
     return item
 
 
-def read(trail_path: str) -> Dict[str, Any]:
+def read(trail_path: str, *, missing_ok: bool = True) -> Dict[str, Any]:
     """Fail-closed read: missing file is no evidence, corrupt lines counted."""
     records: List[Dict[str, Any]] = []
     lines = 0
@@ -164,6 +165,8 @@ def read(trail_path: str) -> Dict[str, Any]:
         # must count as corrupt, never crash the whole read.
         handle = open(trail_path, "rb")
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {"records": [], "disclosure": _disclosure(trail_path, 0, 0, 0)}
 
     with handle:
@@ -197,9 +200,10 @@ def scorecard_from_trail(
     window_s: Optional[float] = None,
     min_samples: int = 30,
     latency_budget_s: Optional[float] = None,
+    missing_ok: bool = True,
 ) -> Dict[str, Any]:
     """Score the trail through provider_scorecard; never invent records."""
-    payload = read(trail_path)
+    payload = read(trail_path, missing_ok=missing_ok)
     attempts = _to_attempts(payload["records"])
 
     from szl_router import provider_scorecard  # lazy: no import cycle
@@ -213,3 +217,29 @@ def scorecard_from_trail(
         "corrupt": disclosure["corrupt"],
     }
     return output
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Report statistics for a local provider attempt trail.")
+    parser.add_argument("trail", help="Existing JSONL attempt trail")
+    parser.add_argument("--latency-budget-s", type=float, help="Inclusive provider attempt budget in seconds")
+    parser.add_argument("--window-s", type=float, help="Seconds back from each provider/model's latest attempt")
+    parser.add_argument("--min-samples", type=int, default=30, help="Minimum sample count for sufficient evidence")
+    args = parser.parse_args(argv)
+    for flag, seconds in (("--latency-budget-s", args.latency_budget_s), ("--window-s", args.window_s)):
+        if seconds is not None and (not math.isfinite(seconds) or seconds < 0):
+            parser.error(f"{flag} must be a finite nonnegative number")
+    if args.min_samples < 1:
+        parser.error("--min-samples must be positive")
+    try:
+        report = scorecard_from_trail(args.trail, latency_budget_s=args.latency_budget_s,
+                                      window_s=args.window_s, min_samples=args.min_samples,
+                                      missing_ok=False)
+        print(json.dumps(report, allow_nan=False))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -76,6 +76,17 @@ in `szl_router.attempt_trail` reports how many recorded provider attempts
 succeeded within 200 ms. Find the result for each provider and model under
 `latency_budget.cards`. Omitting the budget keeps the original report.
 
+An installation containing this reader can print the same report as JSON:
+
+```shell
+python -m szl_router.attempt_trail attempts.jsonl --latency-budget-s 0.2
+```
+
+The command reads an existing local trail. An empty file reports zero attempts.
+A missing or unreadable file exits with an error. Use `--window-s` to select
+a recency window per provider/model and `--min-samples` to set the minimum
+sample count for its evidence flag.
+
 Both shares divide by all retained attempts in that card's time window.
 `confirmed_share` counts successes with a finite, nonnegative latency at or
 below the budget. `possible_share` additionally counts successes whose timing
