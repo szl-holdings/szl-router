@@ -6,6 +6,8 @@ extended by the estate agent (UTF-8 corruption regression).
 """
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -19,6 +21,48 @@ class AttemptTrailTests(unittest.TestCase):
         self.trail_path = os.path.join(
             self._temporary_directory.name, "trail.jsonl"
         )
+
+    def run_cli(self, *args):
+        return subprocess.run(
+            [sys.executable, "-m", "szl_router.attempt_trail", self.trail_path, *args],
+            capture_output=True, text=True, timeout=10,
+        )
+
+    def test_module_cli_matches_the_jsonl_reader(self):
+        for outcome, seconds in [(True, 0.2), (False, 0.1), (True, None)]:
+            attempt_trail.record(self.trail_path, "local", "model", outcome, seconds, ts=1)
+        with open(self.trail_path, "a", encoding="utf-8") as stream:
+            stream.write("broken JSON\n")
+        result = self.run_cli("--latency-budget-s", "0.2", "--window-s", "0", "--min-samples", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), attempt_trail.scorecard_from_trail(
+            self.trail_path, latency_budget_s=0.2, window_s=0, min_samples=2))
+        default = self.run_cli()
+        self.assertEqual(default.returncode, 0, default.stderr)
+        self.assertEqual(json.loads(default.stdout), attempt_trail.scorecard_from_trail(self.trail_path))
+
+    def test_module_cli_distinguishes_missing_from_empty_trail(self):
+        missing = self.run_cli()
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(missing.stdout, "")
+        self.assertIn("No such file", missing.stderr)
+        with open(self.trail_path, "wb"):
+            pass
+        empty = self.run_cli()
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(json.loads(empty.stdout)["cards"], {})
+
+    def test_module_cli_rejects_invalid_options(self):
+        with open(self.trail_path, "wb"):
+            pass
+        for option, value in [("--latency-budget-s", "-1"), ("--latency-budget-s", "NaN"),
+                              ("--window-s", "Infinity"), ("--window-s", "-1"),
+                              ("--min-samples", "0"), ("--min-samples", "1.5")]:
+            with self.subTest(option=option, value=value):
+                error = self.run_cli(option, value)
+                self.assertEqual(error.returncode, 2)
+                self.assertEqual(error.stdout, "")
+                self.assertNotIn("Traceback", error.stderr)
 
     def test_record_read_roundtrip(self):
         self.trail_path = os.path.join(
@@ -225,6 +269,26 @@ class AttemptTrailTests(unittest.TestCase):
             sorted(card["samples"] for card in result["cards"].values()),
             [1, 2],
         )
+
+    def test_budget_uses_each_cards_window_and_retains_corrupt_count(self):
+        for args in [("a", "m", False, 0.01, 9), ("a", "m", True, None, 10),
+                     ("a", "m", True, -1.0, 10), ("a", "m", True, 0.20, 10),
+                     ("b", "m", False, None, 4), ("b", "m", True, 0.30, 4)]:
+            attempt_trail.record(self.trail_path, *args)
+        with open(self.trail_path, "a", encoding="utf-8") as handle:
+            handle.write("invalid JSON\n")
+
+        result = attempt_trail.scorecard_from_trail(
+            self.trail_path, window_s=0, latency_budget_s=0.20)
+        self.assertEqual(result["trail"], {"lines": 7, "kept": 6, "corrupt": 1})
+        cards = result["latency_budget"]["cards"]
+        self.assertEqual(cards["a:m"]["attempts"], 3)
+        self.assertEqual(cards["a:m"]["successes_within_budget"], 1)
+        self.assertEqual(cards["a:m"]["successes_without_valid_latency"], 2)
+        self.assertEqual(cards["a:m"]["confirmed_share"], 1 / 3)
+        self.assertEqual(cards["a:m"]["possible_share"], 1)
+        self.assertEqual(cards["b:m"]["attempts"], 2)
+        self.assertEqual(cards["b:m"]["possible_share"], 0)
 
     def test_scorecard_from_trail_empty(self):
         result = attempt_trail.scorecard_from_trail(self.trail_path)

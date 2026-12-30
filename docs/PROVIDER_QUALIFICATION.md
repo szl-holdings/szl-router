@@ -67,3 +67,40 @@ listing is only a status observation. Remote mutable model aliases retain
 `UNAVAILABLE_MUTABLE_MODEL_ALIAS` until immutable executing artifact identity
 is independently attested. This document does not authorize a Space write or
 claim deployed inference.
+
+## Evaluating latency from recorded attempts
+
+Pass a budget in seconds to the offline scorecard for a joint success and
+latency statistic. For example, `scorecard_from_trail(path, latency_budget_s=0.2)`
+in `szl_router.attempt_trail` reports how many recorded provider attempts
+succeeded within 200 ms. Find the result for each provider and model under
+`latency_budget.cards`. Omitting the budget keeps the original report.
+
+An installation containing this reader can print the same report as JSON:
+
+```shell
+python -m szl_router.attempt_trail attempts.jsonl --latency-budget-s 0.2
+```
+
+The command reads an existing local trail. An empty file reports zero attempts.
+A missing or unreadable file exits with an error. Use `--window-s` to select
+a recency window per provider/model and `--min-samples` to set the minimum
+sample count for its evidence flag.
+
+Both shares divide by all retained attempts in that card's time window.
+`confirmed_share` counts successes with a finite, nonnegative latency at or
+below the budget. `possible_share` additionally counts successes whose timing
+could not be measured. Failures contribute only to the denominator.
+`confirmed_share_wilson95_lower` gives the Wilson lower bound for the
+confirmed fraction. The gap between the two shares measures missing timing
+evidence. Corrupt JSONL records are excluded before grouping and counted in
+`trail.corrupt`. An empty trail produces no cards.
+
+When calling `provider_scorecard.scorecard` directly with a budget, supply a
+boolean outcome and a numeric or null latency. Nonnumeric values, booleans
+used as numbers and integers too large for a float raise `ValueError`.
+Missing, negative and nonfinite numeric timings count as unknown on success.
+
+Each retry is a separate provider attempt. This report measures the recorded
+attempt duration. It has no token timestamps, logical-request latency or
+wall-clock throughput measurement.
