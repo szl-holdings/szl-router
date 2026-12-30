@@ -127,6 +127,63 @@ class UnqualifiedGridTests(unittest.TestCase):
         self.assertEqual(result["x_szl_provenance"]["cost"]["amount_usd"], 0.0)
         self.assertEqual(self.calls, [("chat", "box_gpu", "model")])
 
+    def test_paid_candidate_never_displaces_last_configured_gpu(self):
+        # Regression: a configured Moonshot key used to skip the GPU and
+        # then fail the only remaining route for lack of a token ceiling.
+        box = core.PROVIDERS["box_gpu"]
+        with patch.dict(os.environ, {
+            core.BACKEND_ENV: "laptop",
+            box.base_url_env: "http://127.0.0.1:1/v1",
+            box.key_env: "test-only",
+            core.PROVIDERS["moonshot"].key_env: "test-only",
+        }), patch.object(core, "_cooldown_remaining",
+                         side_effect=lambda name: 5 if name == "box_gpu" else 0), \
+             patch.object(core, "_clear_cooldown"), \
+             patch.object(core.spend_guard, "reserve_call",
+                          side_effect=AssertionError("unexpected paid reservation")):
+            for ceiling in (None, 12):
+                result = core.chat("szl-large", MESSAGES, max_tokens=ceiling)
+                self.assertEqual(result["x_szl_provenance"]["provider"], "box_gpu")
+            self.assertEqual(self.calls, [("chat", "box_gpu", "llama3.1:8b")] * 2)
+
+    def test_warm_lookahead_skips_paid_but_keeps_scanning(self):
+        paid = ("moonshot", "kimi-k3.1-pro")
+        gpu = ("box_gpu", "demo")
+        box = core.PROVIDERS["box_gpu"]
+        with patch.dict(os.environ, {
+            core.PROVIDERS["moonshot"].key_env: "test-only",
+            box.base_url_env: "http://127.0.0.1:1/v1",
+            box.key_env: "test-only",
+        }), patch.object(core, "_cooldown_remaining", return_value=0) as remaining:
+            self.assertFalse(core._warm_candidate_later([paid], 0))
+            self.assertTrue(core._warm_candidate_later([paid, gpu], 0))
+            self.assertFalse(core._warm_candidate_later([gpu, paid], 1))
+            remaining.return_value = 10
+            self.assertFalse(core._warm_candidate_later([paid, gpu], 0))
+        self.assertEqual(self.calls, [])
+
+    def test_declared_policy_is_per_model_and_does_not_authorize_inference(self):
+        with patch.dict(os.environ, {
+            core.PROVIDERS["nemotron_hf_router"].key_env: "test-only",
+            core.PROVIDERS["nvidia_nim"].key_env: "test-only",
+        }), patch.object(core.spend_guard, "reserve_call",
+                         side_effect=AssertionError("status must not reserve")):
+            status = core.status()
+            policies = status["declared_chat_policy"]
+            for name, routes in status["logical_models"].items():
+                self.assertEqual([(r["provider"], r["upstream_model"]) for r in policies[name]],
+                                 list(routes))
+            self.assertEqual([r["policy"] for r in policies["szl-nemotron"]],
+                             ["BLOCKED", "BLOCKED"])
+            self.assertEqual([r["policy"] for r in policies["szl-nemokimi"]],
+                             ["BLOCKED", "RESERVATION_REQUIRED"])
+            self.assertEqual(policies["szl-large"][0]["policy"], "NO_RESERVATION_REQUIRED")
+            self.assertEqual(core._chat_policy("unknown"), "BLOCKED")
+            self.assertTrue(all(p["inference_readiness"] == "NOT_PROBED"
+                                for p in status["providers"]))
+            self.assertNotIn("test-only", str(status))
+            self.assertEqual(self.calls, [])
+
     def test_paid_routes_fail_closed_before_advisory_ledger_or_transport(self):
         provider = core.PROVIDERS["moonshot"]
         os.environ[provider.key_env] = "synthetic-key"

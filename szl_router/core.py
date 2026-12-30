@@ -233,7 +233,7 @@ PROVIDERS: Dict[str, Provider] = {
         energy_source="grid",
         note="Kimi paid cloud. kimi-k3.1-pro owner-qualified 2026-11-19 (strict pre-call USD reservation); other Kimi models stay blocked paid-grid.",
     ),
-    # --- Nemotron via HF Inference Router (owner-qualified 2026-12-07) -------
+    # --- Nemotron via HF Inference Router (historical probe only) ------------
     "nemotron_hf_router": Provider(
         name="nemotron_hf_router",
         base_url_env="HF_ROUTER_BASE_URL",
@@ -241,11 +241,9 @@ PROVIDERS: Dict[str, Provider] = {
         key_env="HF_ROUTER_TOKEN",
         sovereign=False,
         energy_source="grid",
-        note="NVIDIA Nemotron-3-Nano-30B-A3B-BF16 via the HF Inference Router "
-             "(metered; rail-tested 2026-12-07 nonce SZL-OPS24-NEMO-TEST-5e31, "
-             "HTTP 200 1.69s ~$0.00003/short call). Owner-qualified for PRODUCTION "
-             "routing 2026-12-07. NOT sovereign; grid tier; skipped at call time "
-             "when HF_ROUTER_TOKEN is unset, never faked.",
+        note="NVIDIA Nemotron-3-Nano-30B-A3B-BF16 via HF Inference Router. "
+             "Historical probe only. Metered grid route blocked pending "
+             "model-specific pricing and quota qualification.",
     ),
     # --- config-selected SaladCloud serving upstream (org alloyscape) ---------
     # Inert unless the operator selects it with SZL_ROUTER_BACKEND=salad. It is
@@ -276,15 +274,13 @@ PROVIDERS: Dict[str, Provider] = {
 Route = Tuple[str, str]
 
 MODEL_ROUTES: Dict[str, List[Route]] = {
-    # Nemotron production logical model (owner-qualified 2026-12-07): NVIDIA
-    # Nemotron-3-Nano-30B-A3B-BF16 through the HF router, NIM as grid fallback.
+    # Declared candidates only. Neither grid route is currently admitted.
     "szl-nemotron": [
         ("nemotron_hf_router", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
         ("nvidia_nim", "nvidia/nemotron-3-nano-30b-a3b"),
     ],
-    # Nemotron + Kimi Pro as ONE production route (owner-qualified 2026-12-07):
-    # Nemotron-3-Nano-30B-A3B-BF16 first (grid, metered), Kimi Pro as paid fallback
-    # under the existing strict pre-call USD reservation (owner-qualified 2026-11-19).
+    # Sequential fallback. The HF grid candidate remains blocked. The Kimi
+    # candidate requires a per-request reservation before transport.
     "szl-nemokimi": [
         ("nemotron_hf_router", "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"),
         ("moonshot", "kimi-k3.1-pro"),
@@ -1155,13 +1151,24 @@ def _clear_cooldown(provider_name: str) -> None:
         _COOLDOWN_UNTIL.pop(provider_name, None)
 
 
+def _chat_policy(tier: str) -> str:
+    """Static policy only. No configuration probe, spend check or inference."""
+    if tier in ("sovereign", "salad-serving"):
+        return "NO_RESERVATION_REQUIRED"
+    if tier == "qualified-paid":
+        return "RESERVATION_REQUIRED"
+    return "BLOCKED"
+
+
 def _warm_candidate_later(routes: List[Route], next_index: int) -> bool:
-    """True if any route at/after next_index is available and NOT cooling —
-    i.e. skipping the current cooled provider still leaves a real candidate."""
-    for provider_name, _up in routes[next_index:]:
+    """Only an available, non-cooling route without a pending reservation
+    can displace the last usable upstream. Paid routes retain their normal
+    turn in the chain if that upstream fails. Never reserve in lookahead.
+    """
+    for provider_name, upstream_model in routes[next_index:]:
         p = PROVIDERS.get(provider_name)
         if (p is not None and p.available()
-                and _tier_of(p, _up) not in ("unqualified-grid", "paid-grid")
+                and _chat_policy(_tier_of(p, upstream_model)) == "NO_RESERVATION_REQUIRED"
                 and _cooldown_remaining(provider_name) <= 0):
             return True
     return False
@@ -1663,7 +1670,7 @@ def chat(
                 continue
 
         # FAILURE COOLDOWN: skip a recently-failed upstream ONLY while a warm
-        # candidate (available, not cooling) remains later in the chain. The
+        # candidate without a pending reservation remains in the chain. The
         # skip lands in the attempt trail so the receipt shows why this
         # provider was not consulted. Last-resort routes are always tried.
         _cd_left = _cooldown_remaining(provider_name)
@@ -2128,6 +2135,17 @@ def status() -> Dict[str, Any]:
     return {
         "providers": out,
         "logical_models": {k: v for k, v in MODEL_ROUTES.items()},
+        # Declared routes before backend overrides and request-specific checks.
+        # Keep the legacy logical_models shape and expose policy per model.
+        "declared_chat_policy": {
+            name: [
+                {"provider": provider, "upstream_model": upstream,
+                 "policy": _chat_policy(_tier_of(PROVIDERS[provider], upstream))
+                 if provider in PROVIDERS else "BLOCKED"}
+                for provider, upstream in routes
+            ]
+            for name, routes in MODEL_ROUTES.items()
+        },
         "embed_models": {k: v for k, v in EMBED_ROUTES.items()},
         "default_model": DEFAULT_MODEL,
         "backend": salad_backend_state(),
