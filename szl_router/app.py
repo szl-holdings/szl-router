@@ -292,37 +292,39 @@ async def chat_completions(request: Request) -> JSONResponse:
         # Streaming is not implemented; answering a stream request with a plain
         # JSON body breaks OpenAI SSE clients silently. Fail loud instead.
         raise HTTPException(status_code=400, detail="stream=true is not supported by szl-router")
-    model = body.get("model") or core.DEFAULT_MODEL
-    if not isinstance(model, str):
+    requested_model = body.get("model") or core.DEFAULT_MODEL
+    if not isinstance(requested_model, str):
         raise HTTPException(status_code=400, detail="model must be a string")
-    if not _is_known_chat_model(model):
-        return _model_not_found(model, "chat")
-    requested_model = model
+    if not _is_known_chat_model(requested_model):
+        return _model_not_found(requested_model, "chat")
     selection = _ROLLOUT.select(
-        model,
+        requested_model,
         caller_key=rollout.caller_key_for(
             _header_id(request, "x-szl-tenant"),
             _header_id(request, "x-request-id") or uuid.uuid4().hex),
     )
+    headers: Dict[str, str] = {}
+    rollout_block = None
     if selection.reason != "no_plan":
-        if _is_known_chat_model(selection.target):
-            model = selection.target
-        elif selection.stable_target and _is_known_chat_model(selection.stable_target):
-            # The plan named an unknown target: serve the route's verified stable target.
-            model = selection.stable_target
-            selection = rollout.Selection(requested_model, "stable", model, -1, 0.0,
-                                          None, "target_unknown_fallback_stable",
-                                          selection.plan_id, selection.plan_version,
-                                          stable_target=model)
-        else:
-            selection = rollout.Selection(requested_model, "stable", requested_model, -1, 0.0,
-                                          None, "target_unknown_fallback",
-                                          selection.plan_id, selection.plan_version)
+        if not _is_known_chat_model(selection.target):
+            stable = selection.stable_target
+            if stable and _is_known_chat_model(stable):
+                selection = rollout.Selection(requested_model, "stable", stable, -1, 0.0,
+                                              None, "target_unknown_fallback_stable",
+                                              selection.plan_id, selection.plan_version,
+                                              stable_target=stable)
+            else:
+                selection = rollout.Selection(requested_model, "stable", requested_model, -1, 0.0,
+                                              None, "target_unknown_fallback",
+                                              selection.plan_id, selection.plan_version)
+        # Record the final dispatch choice, including any fallback, even on a 502.
+        rollout_block = selection.as_receipt_block()
+        headers["x-szl-rollout"] = json.dumps(rollout_block, separators=(",", ":"), sort_keys=True)
     # Bind the exact finite-JSON request BEFORE any model dispatch or payment.
     # Reject unsupported Python/NaN payloads instead of serving a response
     # whose claimed request digest would be ambiguous or impossible to mint.
     try:
-        req_digest = receipts.request_digest(model, messages)
+        req_digest = receipts.request_digest(requested_model, messages)
     except (TypeError, ValueError, OverflowError, RecursionError):
         raise HTTPException(status_code=400,
                             detail="messages must contain only finite JSON values") from None
@@ -332,7 +334,7 @@ async def chat_completions(request: Request) -> JSONResponse:
         # event loop (and every other request, including /healthz).
         result = await run_in_threadpool(
             core.chat,
-            model,
+            selection.target,
             messages,
             temperature=body.get("temperature"),
             max_tokens=body.get("max_tokens"),
@@ -340,15 +342,21 @@ async def chat_completions(request: Request) -> JSONResponse:
                    if k not in {"model", "messages", "temperature", "max_tokens", "stream"}},
         )
     except core.RouterError as e:
+        failure: Dict[str, Any] = {"attempts": [a.__dict__ for a in e.attempts]}
+        if rollout_block is not None:
+            failure["rollout"] = rollout_block
         return JSONResponse(
             status_code=502,
+            headers=headers,
             content={
                 "error": {"message": str(e), "type": "router_all_routes_failed"},
-                "x_szl_provenance": {"attempts": [a.__dict__ for a in e.attempts]},
+                "x_szl_provenance": failure,
             },
         )
-    headers: Dict[str, str] = {}
     prov = result.get("x_szl_provenance", {})
+    if rollout_block is not None:
+        prov["rollout"] = rollout_block
+        result["x_szl_provenance"] = prov
     # Observer frame (R3 doctrine: a receipt is honest RELATIVE to who asked and
     # how they were authenticated). No PII, no key material — just the frame.
     observer = {
@@ -368,7 +376,7 @@ async def chat_completions(request: Request) -> JSONResponse:
     grid_context = grid.current_grid_context() if grid.enabled() else None
     envelope = receipts.build_envelope(
         provenance=prov,
-        model=model,
+        model=selection.target,
         usage=result.get("usage"),
         req_digest=req_digest,
         # For "szl-auto" this signs the routing decision INTO the receipt; None
@@ -381,9 +389,7 @@ async def chat_completions(request: Request) -> JSONResponse:
     )
     if envelope is not None:
         headers["x-szl-receipt"] = receipts.encode_header(envelope)
-    if selection.reason != "no_plan":
-        headers["x-szl-rollout"] = json.dumps(selection.as_receipt_block(),
-                                              separators=(",", ":"), sort_keys=True)
+    if rollout_block is not None:
         # Fire-and-forget; the mirrored response is discarded and never returned.
         _SHADOW.mirror(selection.shadow_target, {
             "messages": messages, "temperature": body.get("temperature"),
