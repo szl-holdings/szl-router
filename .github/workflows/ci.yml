@@ -66,10 +66,15 @@ jobs:
       - name: Install dependencies
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          # Exercise the same dependency contract users get from pyproject.toml,
-          # including the published szl-receipt-dsse distribution in `sign`.
-          python -m pip install ".[test,sign]" "huggingface_hub==1.10.1"
+          python -m pip install --upgrade pip "build>=1.2"
+          # Match the publisher's sdist-to-wheel build before testing the installed package.
+          dist_dir="$(mktemp -d)"
+          python -m build --outdir "$dist_dir" .
+          wheels=("$dist_dir"/*.whl)
+          test "${#wheels[@]}" -eq 1
+          test -f "${wheels[0]}"
+          python -m pip install --no-deps --force-reinstall "${wheels[0]}"
+          python -m pip install "${wheels[0]}[test,sign]" "huggingface_hub==1.10.1"
           python -m pip check
 
       - name: Smoke the installed gateway outside the checkout
@@ -97,6 +102,10 @@ jobs:
               assert receipt["public_key_pem"] is None
               assert receipt["ephemeral"] is False
           PY
+
+      - name: Smoke the installed attempt scorecard outside the checkout
+        working-directory: ${{ runner.temp }}
+        run: python -I "$GITHUB_WORKSPACE/scripts/check_installed_attempt_reader.py"
 
       - name: Syntax gate (compileall)
         run: python -m compileall szl_router
