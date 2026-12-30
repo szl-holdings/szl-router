@@ -592,12 +592,24 @@ class WorkflowWiringTests(unittest.TestCase):
         verifier = (root / "hf-space-drift-check.yml").read_text(encoding="utf-8")
         name = re.search(r"^name: (.+)$", publisher, re.MULTILINE).group(1)
         self.assertIn(f"workflows: [{name}]", verifier)
-        paths_block = publisher.split("    paths:\n", 1)[1].split("\npermissions:", 1)[0]
-        published_paths = set(re.findall(r'^\s+- "([^"]+)"', paths_block, re.MULTILINE))
-        published_paths = {path.removesuffix("/**") for path in published_paths}
-        selection = verifier.split("git log -1 --format=%H --", 1)[1].split(')"', 1)[0]
-        selected_paths = set(selection.replace("\\", "").split())
-        self.assertEqual(published_paths, selected_paths)
+        self.assertIn("  push:\n    branches: [main]\n", publisher)
+        self.assertNotRegex(publisher, r"(?m)^\s+paths(?:-ignore)?:")
+        self.assertNotIn("git log -1", verifier)
+        self.assertIn('revision="$GITHUB_SHA"', verifier)
+        self.assertIn('revision="$WORKFLOW_RUN_HEAD_SHA"', verifier)
+        self.assertIn('test "$GITHUB_REF" = "refs/heads/main"', verifier)
+
+    def test_production_checks_main_before_each_write_and_carries_forward_hub_parent(self):
+        path = Path(__file__).resolve().parent / ".github/workflows/hf-space-deploy.yml"
+        deploy = path.read_text(encoding="utf-8")
+        for script in ("hf_space_bootstrap", "hf_space_deploy"):
+            step = next(s for s in deploy.split("      - name: ") if f"python scripts/{script}.py" in s)
+            self.assertIn('test "$GITHUB_REF" = "refs/heads/main"', step)
+            self.assertIn("gh api repos/szl-holdings/szl-router/git/ref/heads/main", step)
+            self.assertIn('if [[ "$current_main" != "$GITHUB_SHA" ]]; then', step)
+            self.assertLess(step.index("unset GH_TOKEN"), step.index("python scripts/"))
+        self.assertIn('--expected-parent "$parent"', deploy)
+        self.assertIn(".observed_revision", deploy)
 
     def test_preflight_compiles_in_memory_without_import_bytecode(self):
         root = Path(__file__).resolve().parent / ".github/workflows"

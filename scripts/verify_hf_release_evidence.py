@@ -20,11 +20,11 @@ from pathlib import Path
 
 if __package__:
     from .hf_space_drift_check import (
-        EVIDENCE_SCHEMA, SOURCE_PATH, SOURCE_REPOSITORY, new_evidence,
+        EVIDENCE_SCHEMA, SOURCE_BINDING_FILENAME, SOURCE_PATH, SOURCE_REPOSITORY, new_evidence,
     )
 else:
     from hf_space_drift_check import (
-        EVIDENCE_SCHEMA, SOURCE_PATH, SOURCE_REPOSITORY, new_evidence,
+        EVIDENCE_SCHEMA, SOURCE_BINDING_FILENAME, SOURCE_PATH, SOURCE_REPOSITORY, new_evidence,
     )
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -134,9 +134,11 @@ def _timestamp(value: object, *, field: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _validate_files(publication: dict[str, object]) -> None:
-    files = publication["files"]
-    assert isinstance(files, list)
+def validate_publication_files(publication: dict[str, object]) -> None:
+    """Check the tracked source file evidence and the count including the generated binding."""
+    files = publication.get("files")
+    if type(files) is not list:
+        _fail("EVIDENCE_CONTRACT_REJECTED", "Publication files must be an array.")
     paths: set[str] = set()
     for entry in files:
         if type(entry) is not dict or set(entry) != _FILE_FIELDS:
@@ -145,6 +147,8 @@ def _validate_files(publication: dict[str, object]) -> None:
             _string(entry, key)
         path = entry["path"]
         assert isinstance(path, str)
+        if path == SOURCE_BINDING_FILENAME:
+            _fail("EVIDENCE_CONTRACT_REJECTED", "The generated binding cannot also count as a tracked source file.")
         if path in paths:
             _fail("EVIDENCE_CONTRACT_REJECTED", "Publication file entries contain a duplicate path.")
         paths.add(path)
@@ -157,9 +161,9 @@ def _validate_files(publication: dict[str, object]) -> None:
             _fail("ARTIFACT_DIGEST_MISMATCH", "A source and published artifact digest differ.")
 
     for key in ("expected_files", "observed_files", "files_checked"):
-        if type(publication[key]) is not int:
+        if type(publication.get(key)) is not int:
             _fail("EVIDENCE_CONTRACT_REJECTED", f"Publication field {key} must be an integer.")
-    if publication["missing_files"] != [] or publication["unexpected_files"] != []:
+    if publication.get("missing_files") != [] or publication.get("unexpected_files") != []:
         _fail("EVIDENCE_CONTRACT_REJECTED", "Accepted evidence cannot contain publication drift entries.")
     if (
         publication["files_checked"] != len(files)
@@ -238,7 +242,7 @@ def _validate_evidence(
     _expect(publication, "source_binding_state", "ALIGNED")
     _expect(publication, "bytes_state", "ALIGNED")
     _expect(publication, "output_set_state", "EXACT")
-    _validate_files(publication)
+    validate_publication_files(publication)
 
     _expect(deployment, "endpoint_binding_state", "PROVIDER_MATCHED")
     _expect(deployment, "provider_stage", "RUNNING", code="PROVIDER_STAGE_NOT_RUNNING")

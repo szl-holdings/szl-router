@@ -8,8 +8,10 @@ provider topology, or gateway runtime configuration.
 
 Publication order is deliberate:
 
-1. resolve the existing Space and its immutable parent revision;
-2. upload the exact ``space/`` subtree plus ``SOURCE_BINDING.json``;
+1. confirm the existing Space still matches the observed immutable parent,
+   refusing any provider-only files before upload;
+2. upload the exact ``space/`` subtree plus ``SOURCE_BINDING.json`` and read back
+   the complete tree and every file at the returned immutable revision;
 3. restore the existing Space to public visibility;
 4. restart the Docker Space so the new immutable revision is served; and
 5. verify public visibility and exact provider revision before returning.
@@ -26,7 +28,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
@@ -228,7 +230,7 @@ def _source_binding(repository: str, revision: str) -> dict[str, object]:
     revision = revision.strip().lower()
     if not _REPO_ID.fullmatch(repository):
         sys.exit("Source repository must be an owner/name identifier.")
-    if not _SHA.fullmatch(revision):
+    if not _SHA.fullmatch(revision) or revision == "0" * 40:
         sys.exit("Source revision must be an exact 40-character Git SHA.")
     return {
         "schema": "szl.source-binding/v1",
@@ -243,13 +245,48 @@ def _source_binding(repository: str, revision: str) -> dict[str, object]:
 
 
 def _exact_revision(value: Any, *, field: str) -> str:
-    revision = str(value or "").strip().lower()
-    if not _SHA.fullmatch(revision):
+    revision = value.strip().lower() if isinstance(value, str) else ""
+    if not _SHA.fullmatch(revision) or revision == "0" * 40:
         sys.exit(f"{field} is not an exact immutable revision.")
     return revision
 
 
-def _restore_public_visibility(api: Any, repo_id: str) -> str:
+def _require_uploaded_head(api: Any, repo_id: str, revision: str) -> None:
+    current = api.repo_info(repo_id=repo_id, repo_type="space")
+    if _exact_revision(getattr(current, "sha", ""), field="Uploaded revision") != revision:
+        sys.exit("Space changed between upload and restoration.")
+
+
+def _verify_uploaded_release(api: Any, repo_id: str, revision: str, expected: dict[str, bytes]) -> None:
+    """Verify the authenticated, immutable Hub tree before making it public."""
+    from huggingface_hub import RepoFile, RepoFolder
+
+    target = {"repo_id": repo_id, "repo_type": "space", "revision": revision}
+    files = set(expected)
+    directories = {str(parent) for name in files for parent in PurePosixPath(name).parents}
+    directories.discard(".")
+    for entry in api.list_repo_tree(**target, recursive=True):
+        if isinstance(entry, RepoFile) and entry.path in files:
+            if entry.size != len(expected[entry.path]):
+                raise PublicationSourceError("PUBLICATION_BYTE_DRIFT", f"Uploaded size differs for {entry.path}.")
+            files.remove(entry.path)
+        elif isinstance(entry, RepoFolder) and entry.path in directories:
+            directories.remove(entry.path)
+        else:
+            raise PublicationSourceError("PUBLICATION_OUTPUT_SET_MISMATCH", "Unexpected or repeated Hub tree entry.")
+    if files or directories:
+        raise PublicationSourceError("PUBLICATION_OUTPUT_SET_MISMATCH", "Uploaded tree is missing required entries.")
+
+    # An empty per-run cache cannot supply stale bytes from an older observation.
+    with tempfile.TemporaryDirectory(prefix="router-upload-readback-") as cache:
+        for name, body in expected.items():
+            path = api.hf_hub_download(**target, filename=name, cache_dir=cache)
+            with Path(path).open("rb") as uploaded:
+                if uploaded.read(len(body) + 1) != body:
+                    raise PublicationSourceError("PUBLICATION_BYTE_DRIFT", f"Uploaded bytes differ for {name}.")
+
+
+def _restore_public_visibility(api: Any, repo_id: str, published_revision: str) -> str:
     """Set only the existing Space's visibility; never create or rename it."""
 
     update_settings = getattr(api, "update_repo_settings", None)
@@ -267,8 +304,10 @@ def _restore_public_visibility(api: Any, repo_id: str) -> str:
         method = "update_repo_visibility"
 
     info = api.repo_info(repo_id=repo_id, repo_type="space")
-    if bool(getattr(info, "private", True)):
-        sys.exit("Provider readback still reports the router Space as private.")
+    if _exact_revision(getattr(info, "sha", ""), field="Visibility revision") != published_revision:
+        sys.exit("Space changed during visibility readback. Refusing restart.")
+    if getattr(info, "private", None) is not False:
+        sys.exit("Provider readback did not confirm public visibility. Refusing restart.")
     return method
 
 
@@ -289,6 +328,7 @@ def main() -> None:
     parser.add_argument("--space-dir", default="space")
     parser.add_argument("--repo-id", default="SZLHOLDINGS/llm-router-live")
     parser.add_argument("--token", required=True)
+    parser.add_argument("--expected-parent", required=True, help="Exact Hub revision from bootstrap")
     parser.add_argument(
         "--commit-message",
         default="deploy: restore SZL Router flagship from exact GitHub source",
@@ -319,6 +359,9 @@ def main() -> None:
     _validate_readme(space_dir)
     _validate_source_tree(space_dir)
 
+    if args.source_repository != "szl-holdings/szl-router":
+        sys.exit("Only the canonical router repository can publish this Space.")
+    expected_parent = _exact_revision(args.expected_parent, field="Bootstrap Space revision")
     binding = _source_binding(args.source_repository, args.source_revision)
     snapshot = _source_snapshot(space_dir, str(binding["source_revision"]))
     api = HfApi(token=args.token)
@@ -331,16 +374,30 @@ def main() -> None:
         field="Current Space revision",
     )
 
+    if parent_revision != expected_parent:
+        sys.exit("Space changed since bootstrap. Review the new revision before publishing.")
+
+    api.auth_check(repo_id=repo_id, repo_type="space", write=True)
+
     with tempfile.TemporaryDirectory(prefix="szl-router-space-") as temporary:
         release_dir = Path(temporary) / "space"
         expected = _stage_release(release_dir, snapshot, binding)
         _validate_release_tree(release_dir, expected)
+        # Never prune provider-side additions. An intentional removal needs a
+        # separate reviewed reconciliation, including any Hub-only governance files.
+        paths = api.list_repo_files(repo_id=repo_id, repo_type="space", revision=parent_revision)
+        if (not isinstance(paths, list)
+                or not all(isinstance(path, str) and _safe_source_path(path) for path in paths)
+                or len(set(paths)) != len(paths)):
+            sys.exit("Cannot establish a safe provider file inventory.")
+        extra = set(paths).difference(expected)
+        if extra:
+            sys.exit(f"Refusing publication with {len(extra)} provider-only files. Reconcile first.")
         commit = api.upload_folder(
             repo_id=repo_id,
             repo_type="space",
             folder_path=str(release_dir),
             commit_message=args.commit_message,
-            delete_patterns="*",
             parent_commit=parent_revision,
         )
 
@@ -348,7 +405,11 @@ def main() -> None:
         getattr(commit, "oid", ""),
         field="Published Space revision",
     )
-    visibility_method = _restore_public_visibility(api, repo_id)
+    # Do not change visibility or restart a different revision after a competing write.
+    _require_uploaded_head(api, repo_id, published_revision)
+    _verify_uploaded_release(api, repo_id, published_revision, expected)
+    _require_uploaded_head(api, repo_id, published_revision)
+    visibility_method = _restore_public_visibility(api, repo_id, published_revision)
     _restart_existing_space(api, repo_id)
 
     after = api.repo_info(repo_id=repo_id, repo_type="space")
@@ -361,8 +422,8 @@ def main() -> None:
             "Provider revision changed during restoration: "
             f"published={published_revision}, observed={observed_revision}."
         )
-    if bool(getattr(after, "private", True)):
-        sys.exit("Post-restoration provider readback reports private=true.")
+    if getattr(after, "private", None) is not False:
+        sys.exit("Post-restoration readback did not confirm public visibility.")
 
     print(
         json.dumps(
@@ -374,6 +435,7 @@ def main() -> None:
                 "parent_revision": parent_revision,
                 "published_revision": published_revision,
                 "observed_revision": observed_revision,
+                "verified_files": len(expected),
                 "private": False,
                 "visibility_method": visibility_method,
                 "restart_requested": True,
