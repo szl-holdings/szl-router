@@ -44,7 +44,19 @@ candidates whose dispatch is gated — and every answer comes with a **verifiabl
 (signed when a key is armed, else UNSIGNED-honest) of which model served it, on
 whose hardware, and at what energy/tier.
 
+## Scope and data boundary
+
+Clinical scope is UNKNOWN: the excerpt does not establish that the repository is non-clinical or state whether patient data or PHI are accepted. The coexistence frontier ships a source-only, no-network capacity advisory. The opt-in Ollama route is fixed to the router process's loopback address, with per-alias digest pins and browser requests bound to the selected local provider.
+
 ## 🚀 Quickstart (`docker run`)
+
+## What this is NOT
+
+- Λ = Conjecture 1 is advisory, never "green" or a theorem.
+- A cloud key alone does not qualify a route; without a qualified sovereign upstream, the completion fails closed with an attempt trail.
+- The capacity advisory does not change either router app, launch GPU jobs, route an A11oy request, expose a model port, or grant paid-compute authority.
+- `router_control.app` SHA256 receipts are unsigned content commitments and are distinct from the legacy DSSE receipts of `szl_router.app`.
+- An ephemeral session signing key is a per-session identity, not a persistent one.
 
 ```bash
 docker build -t szl-router .
