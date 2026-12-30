@@ -81,6 +81,62 @@ jobs:
           --ref-type "${{ github.ref_type }}"
           --ref-name "${{ github.ref_name }}"
           --outdir dist
+      - name: Verify the Router reader from the staged distribution
+        run: |
+          python -I - <<'PYVERIFY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          event = os.environ["GITHUB_EVENT_NAME"]
+          if event not in ("release", "push", "pull_request"):
+              raise ValueError("unexpected Router publisher event")
+          output = Path("dist" if event == "release" else "dist/szl-router").resolve()
+          receipt_file = Path("release-gate.json")
+          receipt_bytes = receipt_file.read_bytes()
+          receipt, = json.loads(receipt_bytes)
+          if (re.sub(r"[-_.]+", "-", receipt["package"]).lower() != "szl-router"
+                  or receipt["repository"] != "szl-holdings/szl-router"
+                  or receipt["source_sha"] != os.environ["GITHUB_SHA"]
+                  or receipt["run_id"] != os.environ["GITHUB_RUN_ID"]
+                  or receipt["event"] != event or receipt["environment"] != "pypi"
+                  or receipt["ref"] != os.environ["GITHUB_REF_TYPE"] + ":" + os.environ["GITHUB_REF_NAME"]):
+              raise ValueError("the Router release receipt does not match this run")
+
+          def check_staged_files():
+              wheel, = output.glob("*.whl")
+              sdist, = output.glob("*.tar.gz")
+              files = (wheel, sdist)
+              if any(path.is_symlink() or not path.is_file() for path in files):
+                  raise ValueError("expected regular staged Router distributions")
+              if {path.name: digest(path) for path in files} != receipt["files"]:
+                  raise ValueError("staged Router distributions differ from the gate receipt")
+              return wheel
+
+          wheel = check_staged_files()
+          checker = Path("scripts/check_installed_attempt_reader.py").resolve()
+          if digest(checker) != "1fd29a0eca66372cb44f9787ca63cad871d2a4b2d8cd47ca0d776c305e401106":
+              raise ValueError("the Router wheel checker differs from its reviewed bytes")
+          with tempfile.TemporaryDirectory() as scratch:
+              env = Path(scratch) / "venv"
+              subprocess.run([sys.executable, "-I", "-m", "venv", str(env)], cwd=scratch, check=True)
+              python = str(env / "bin" / "python")
+              subprocess.run([python, "-I", "-m", "pip", "--isolated", "install", "--no-index",
+                              "--no-deps", "--no-cache-dir", str(wheel)], cwd=scratch, check=True)
+              subprocess.run([python, "-I", str(checker)], cwd=scratch, check=True, timeout=30)
+          if receipt_file.read_bytes() != receipt_bytes:
+              raise ValueError("Router gate receipt changed during the installed check")
+          check_staged_files()
+          PYVERIFY
       # actions/upload-artifact v7.0.2
       - name: Upload release-gate receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
