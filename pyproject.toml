@@ -7,14 +7,14 @@ name = "szl-router"
 version = "1.2.1"
 description = "Sovereign, OpenAI-compatible LLM gateway with a receipt on every answer; signed when a key is armed, else UNSIGNED-honest."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "SZL Holdings" }]
 # Floors are the lowest versions that the ci.yml floors job installs together and tests.
 # The tests' TestClient calls need starlette>=0.44.0 (0.37.2 stopped passing app=, which
 # httpx 0.28 removed; 0.44.0 added client=), and fastapi 0.115.7 is the first release whose
-# starlette range reaches 0.44. FastAPI 0.141.1 requires pydantic>=2.9.0, so that is the declared compatible minimum.
-# FastAPI is pinned to 0.141.1 because the later 0.165.x telemetry path calls the
+# starlette range reaches 0.44. The pydantic floor is exercised alongside the pinned FastAPI release.
+# FastAPI is pinned to 0.162.5 because the later 0.165.x telemetry path calls the
 # installed OpenTelemetry logger with an incompatible signature in the supported CI stack.
 dependencies = [
   "fastapi==0.162.5",
@@ -34,7 +34,8 @@ dependencies = [
 sign = ["szl-receipt-dsse>=0.3.3", "cryptography>=42.0.0"]
 # Hugging Face publishers: scripts/hf_space_bootstrap.py, scripts/hf_space_deploy.py and
 # scripts/router_control_space.py (the deploy workflows pin huggingface_hub==1.10.1).
-hf-publish = ["huggingface-hub>=1.10.1"]
+# filelock 4.1.0 is the last Python 3.10 release. Keep both Hub install paths on patched versions.
+hf-publish = ["huggingface-hub>=1.10.1", "filelock>=4.3.0"]
 # test_local_demo.py and test_router_control_space.py import szl_receipt and huggingface_hub
 # at module scope, so test repeats sign and hf-publish. tests/test_dependency_contract.py
 # maps every import to these groups; the floors added here are the lowest versions tested.
@@ -44,6 +45,7 @@ test = [
   "szl-receipt-dsse>=0.3.3",
   "cryptography>=42.0.0",
   "huggingface-hub>=1.10.1",
+  "filelock>=4.3.0",
 ]
 
 [project.scripts]

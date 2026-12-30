@@ -7,7 +7,7 @@
 #   test      — Python 3.12, install the package's test/sign extras, syntax gate
 #               (compileall), then run the offline/deterministic test suite.
 #   floors    — the same suite with every declared dependency floor installed
-#               exactly (Python 3.10, the requires-python floor, and 3.12).
+#               exactly (Python 3.11, the requires-python floor, and 3.12).
 #   doctrine  — calls the org-canonical reusable SZL Doctrine Check, same as
 #               every other szl-holdings repo's doctrine.yml.
 #
@@ -152,7 +152,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

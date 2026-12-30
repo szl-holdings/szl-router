@@ -44,6 +44,20 @@ candidates whose dispatch is gated — and every answer comes with a **verifiabl
 (signed when a key is armed, else UNSIGNED-honest) of which model served it, on
 whose hardware, and at what energy/tier.
 
+## Scope and data boundary
+
+This repository is not a clinical tool. Keep patient records and other sensitive data out of demo requests. The optional Ollama route uses loopback and digest-pinned model aliases. Other routes can send requests to an approved upstream.
+
+Python 3.11 or later is required. The Hub publishing and test extras require a patched version of filelock. To reproduce the locked development environment, run `uv sync --locked --extra test`.
+
+## What this is NOT
+
+- Λ = Conjecture 1 is advisory, never "green" or a theorem.
+- A cloud key alone does not qualify a route; without a qualified sovereign upstream, the completion fails closed with an attempt trail.
+- The capacity advisory does not change either router app, launch GPU jobs, route an A11oy request, expose a model port, or grant paid-compute authority.
+- `router_control.app` SHA256 receipts are unsigned content commitments and are distinct from the legacy DSSE receipts of `szl_router.app`.
+- An ephemeral session signing key is a per-session identity, not a persistent one.
+
 ## 🚀 Quickstart (`docker run`)
 
 ```bash
