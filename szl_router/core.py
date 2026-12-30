@@ -516,6 +516,9 @@ class RouterError(RuntimeError):
 BACKEND_ENV = "SZL_ROUTER_BACKEND"
 SALAD_PROVIDER = "salad"
 SALAD_MODEL_ENV = "SZL_SALAD_SERVING_MODEL"
+SALAD_AUTH_SCHEME_ENV = "SZL_SALAD_SERVING_AUTH_SCHEME"
+SALAD_AUTH_SALAD_API_KEY = "salad-api-key"
+SALAD_AUTH_BEARER = "bearer"
 BACKEND_LAPTOP = "laptop"
 BACKEND_SALAD = "salad"
 BACKEND_INVALID = "invalid"
@@ -579,6 +582,10 @@ def salad_backend_state() -> Dict[str, Any]:
         missing.append(f"{p.key_env} unset")
     if not model:
         missing.append(f"{SALAD_MODEL_ENV} unset")
+    try:
+        salad_auth_scheme()
+    except BackendConfigError as exc:
+        missing.append(str(exc))
     return {
         "selected": selected_backend(),
         "default_backend": BACKEND_LAPTOP,
@@ -591,7 +598,7 @@ def salad_backend_state() -> Dict[str, Any]:
             "url_set": bool(url),
             "key_set": key_set,
             "model_set": bool(model),
-            "upstream_auth_header": "Salad-Api-Key",
+            "upstream_auth_header": _salad_auth_header_name(),
             "problems": missing,
         },
     }
@@ -1195,6 +1202,34 @@ def _cost_detail(provider: Provider, result: Dict[str, Any], upstream_model: str
 # ---------------------------------------------------------------------------
 # Core call
 # ---------------------------------------------------------------------------
+
+def _salad_auth_header_name() -> str:
+    try:
+        scheme = salad_auth_scheme()
+    except BackendConfigError:
+        return "invalid"
+    if scheme == SALAD_AUTH_BEARER:
+        return "Authorization"
+    return "Salad-Api-Key"
+
+
+
+def salad_auth_scheme() -> str:
+    """Header scheme for the Salad serving key. Unset or blank keeps today's
+    Salad-Api-Key. "bearer" sends Authorization: Bearer. Anything else fails
+    closed. The value is a scheme name, never the key."""
+    raw = os.environ.get(SALAD_AUTH_SCHEME_ENV, "").strip().lower()
+    if raw in ("", SALAD_AUTH_SALAD_API_KEY):
+        return SALAD_AUTH_SALAD_API_KEY
+    if raw == SALAD_AUTH_BEARER:
+        return SALAD_AUTH_BEARER
+    raise BackendConfigError(
+        f"{SALAD_AUTH_SCHEME_ENV} has an unknown value; allowed: unset, "
+        f"{SALAD_AUTH_SALAD_API_KEY}, {SALAD_AUTH_BEARER}",
+        [Attempt(SALAD_PROVIDER, "", ok=False, error="salad auth scheme invalid")],
+        terminal_reason="backend_config_invalid")
+
+
 def _upstream_headers(provider: Provider) -> Dict[str, str]:
     headers = {
         "Content-Type": "application/json",
@@ -1206,9 +1241,15 @@ def _upstream_headers(provider: Provider) -> Dict[str, str]:
     key = provider.api_key()
     if key:
         if provider.name == SALAD_PROVIDER:
-            # SaladCloud Container Gateway (auth enabled) reads the key from
-            # the Salad-Api-Key header, not Authorization: Bearer.
-            headers["Salad-Api-Key"] = key
+            # Default: SaladCloud Container Gateway (auth enabled) reads the
+            # key from the Salad-Api-Key header, not Authorization: Bearer.
+            # Opt-in "bearer": a llama.cpp server behind a gateway whose auth
+            # is off checks LLAMA_API_KEY as Authorization: Bearer and ignores
+            # Salad-Api-Key.
+            if salad_auth_scheme() == SALAD_AUTH_BEARER:
+                headers["Authorization"] = "Bearer " + key
+            else:
+                headers["Salad-Api-Key"] = key
         else:
             headers["Authorization"] = "Bearer " + key
     return headers
